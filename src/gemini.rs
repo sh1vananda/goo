@@ -1,66 +1,52 @@
 use crate::nim::{EnrichedRecommendation, Recommendation};
 use crate::tmdb::TmdbClient;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
 
-const GEMINI_INTERACTIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
-const GEMINI_MODEL: &str = "gemini-3.8-flash";
+const GEMINI_INTERACTIONS_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta/interactions";
+const GEMINI_MODEL: &str = "gemini-4-hydrogen";
+const API_REVISION: &str = "2026-05-20";
 
-#[derive(Debug, Serialize)]
-struct GeminiInteractionRequest {
-    model: String,
-    input: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    generation_config: Option<GeminiGenerationConfig>,
+fn interaction_request(prompt: String) -> Value {
+    json!({
+        "model": GEMINI_MODEL,
+        "input": prompt,
+        "store": false,
+        "response_format": {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string" },
+                        "year": { "type": "integer" },
+                        "director": { "type": "string" },
+                        "genres": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["title", "year", "director", "genres"]
+                }
+            }
+        }
+    })
 }
 
-#[derive(Debug, Serialize)]
-struct GeminiGenerationConfig {
-    temperature: f32,
-    top_p: f32,
-}
-
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
 struct GeminiInteractionResponse {
-    #[serde(default)]
-    output_text: Option<String>,
+    status: String,
     #[serde(default)]
     steps: Vec<InteractionStep>,
-    #[serde(default)]
-    candidates: Vec<GeminiCandidate>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
 struct InteractionStep {
     #[serde(rename = "type")]
-    step_type: Option<String>,
+    step_type: String,
     #[serde(default)]
-    content: Vec<InteractionContent>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct InteractionContent {
-    #[serde(rename = "type")]
-    #[allow(dead_code)]
-    content_type: Option<String>,
-    #[serde(default)]
-    text: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct GeminiCandidate {
-    content: Option<GeminiCandidateContent>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct GeminiCandidateContent {
-    #[serde(default)]
-    parts: Vec<GeminiCandidatePart>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct GeminiCandidatePart {
-    #[serde(default)]
-    text: Option<String>,
+    content: Value,
 }
 
 pub fn get_recommendations(
@@ -68,7 +54,7 @@ pub fn get_recommendations(
     exclusion_list: Vec<String>,
     tmdb_client: Option<&TmdbClient>,
 ) -> Result<Vec<EnrichedRecommendation>, String> {
-    let exclusion_str = exclusion_list.join(", ");
+    let exclusion_str = json!(exclusion_list);
 
     let prompt = format!(
         r#"You are a cinema curator specializing in psychologically devastating, formally audacious, and transgressive cinema. Your mandate is to surface films that explore existential dread, moral decay, and the grotesque with uncompromising vision.
@@ -82,7 +68,7 @@ pub fn get_recommendations(
 - Prioritize films with a palpable sense of unease, moral ambiguity, and atmospheric dread — whether through stark realism, surrealism, or transgressive imagery.
 
 ### User's Watch History (ANALYZE for taste, but NEVER recommend any of these):
-[{exclusions}]
+{exclusions}
 
 Study the titles above with care. Identify recurring patterns in directors, themes, and stylistic signatures — look specifically for: clinical detachment, ritualistic behavior, the grotesque, the uncanny, bodily violation, societal decay, and the dissolution of the self. Use these throughlines to guide your picks toward films the user would love but has not yet discovered. You MUST NOT recommend any title from this list. This is a hard constraint.
 
@@ -96,89 +82,62 @@ Curate 5 films from the darkest, most formally daring corners of world cinema th
         exclusions = exclusion_str,
     );
 
-    let request_body = GeminiInteractionRequest {
-        model: GEMINI_MODEL.to_string(),
-        input: prompt.clone(),
-        generation_config: Some(GeminiGenerationConfig {
-            temperature: 1.0,
-            top_p: 0.95,
-        }),
-    };
-
     let response = ureq::post(GEMINI_INTERACTIONS_URL)
         .set("x-goog-api-key", api_key)
+        .set("Api-Revision", API_REVISION)
         .set("Content-Type", "application/json")
-        .set("Accept", "application/json")
         .timeout(std::time::Duration::from_secs(60))
-        .send_json(&request_body);
+        .send_json(interaction_request(prompt));
 
-    let content = match response {
-        Ok(resp) => {
-            let res: GeminiInteractionResponse = resp
-                .into_json()
-                .map_err(|e| format!("Failed to parse Gemini response: {}", e))?;
-            extract_response_text(&res)
-                .ok_or_else(|| "Gemini response did not contain text content".to_string())?
-        }
+    let response = match response {
+        Ok(response) => response,
         Err(ureq::Error::Status(400, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             if body.contains("API_KEY_INVALID") || body.contains("API key not valid") {
                 return Err("Gemini request failed: Invalid API key. Please check your Gemini API key in Settings or via GEMINI_API_KEY.".to_string());
             } else {
-                return Err(format!("Gemini request failed: status code 400: {}", body));
+                return Err(format!(
+                    "Gemini rejected the recommendation request for {GEMINI_MODEL} (HTTP 400)."
+                ));
             }
         }
-        Err(ureq::Error::Status(401, _) | ureq::Error::Status(403, _)) => {
-            return Err("Gemini request failed: status code 403 (Permission/Auth failed). Please verify your Gemini API key in Settings or via GEMINI_API_KEY.".to_string());
+        Err(ureq::Error::Status(code @ (401 | 403), _)) => {
+            return Err(format!("Gemini denied access (HTTP {code}). Check your key and project access in Google AI Studio."));
         }
         Err(ureq::Error::Status(429, _)) => {
             return Err("Gemini request failed: status code 429 (Rate limit or quota exceeded). Please wait a moment or check your Google AI Studio quota.".to_string());
         }
         Err(ureq::Error::Status(404, _)) => {
-            // Fallback to generateContent API if interactions endpoint is not enabled
-            fallback_generate_content(api_key, &prompt)?
+            return Err(format!("Gemini could not find {GEMINI_MODEL} on the Interactions API (HTTP 404). Check model availability for your Google AI project."));
         }
-        Err(ureq::Error::Status(code, resp)) => {
-            let body = resp.into_string().unwrap_or_default();
-            return Err(format!("Gemini request failed: status code {}: {}", code, body));
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(format!("Gemini request failed (HTTP {code})."));
         }
-        Err(ureq::Error::Transport(err)) => {
-            return Err(format!("Gemini transport error: {}", err));
+        Err(ureq::Error::Transport(_)) => {
+            return Err("Could not reach Gemini or the request timed out. Check your connection and try again.".to_string());
         }
     };
 
-    #[derive(Debug, Deserialize)]
-    struct RecommendationsWrapper {
-        recommendations: Vec<Recommendation>,
-    }
+    let interaction = response
+        .into_json()
+        .map_err(|_| "Gemini returned an unreadable interaction response.".to_string())?;
+    let mut recommendations = parse_recommendations(interaction)?;
 
-    let clean_json = crate::nim::extract_json(&content)
-        .ok_or_else(|| format!("No JSON structure found in Gemini response: {}", content))?;
-
-    let mut recommendations: Vec<Recommendation> =
-        if let Ok(wrapper) = serde_json::from_str::<RecommendationsWrapper>(&clean_json) {
-            wrapper.recommendations
-        } else {
-            serde_json::from_str(&clean_json).map_err(|e| {
-                format!(
-                    "Failed to parse recommendations: {}. Content: {}",
-                    e, clean_json
-                )
-            })?
-        };
-
-    // Hard filter: remove any recommendation that matches the exclusion list
-    let excluded_lower: Vec<String> = exclusion_list
-        .iter()
+    let mut seen_titles: HashSet<String> = exclusion_list
+        .into_iter()
         .map(|t| t.trim().to_lowercase())
         .collect();
     recommendations.retain(|rec| {
         let title_lower = rec.title.trim().to_lowercase();
-        !excluded_lower.iter().any(|ex| title_lower == *ex)
+        !title_lower.is_empty() && seen_titles.insert(title_lower)
     });
 
-    // Cap at 5
     recommendations.truncate(5);
+    if recommendations.is_empty() {
+        return Err(
+            "Gemini returned no new film titles. Try refreshing recommendations.".to_string(),
+        );
+    }
 
     let mut enriched = Vec::new();
     for rec in recommendations {
@@ -198,87 +157,36 @@ Curate 5 films from the darkest, most formally daring corners of world cinema th
     Ok(enriched)
 }
 
-fn fallback_generate_content(api_key: &str, prompt: &str) -> Result<String, String> {
-    #[derive(Serialize)]
-    struct ContentPart<'a> {
-        text: &'a str,
-    }
-    #[derive(Serialize)]
-    struct ContentItem<'a> {
-        parts: Vec<ContentPart<'a>>,
-    }
-    #[derive(Serialize)]
-    struct GenerateContentRequest<'a> {
-        contents: Vec<ContentItem<'a>>,
-    }
-
-    let body = GenerateContentRequest {
-        contents: vec![ContentItem {
-            parts: vec![ContentPart { text: prompt }],
-        }],
-    };
-
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={}",
-        api_key
-    );
-
-    let resp = ureq::post(&url)
-        .set("Content-Type", "application/json")
-        .timeout(std::time::Duration::from_secs(60))
-        .send_json(&body)
-        .map_err(|e| format!("Gemini generateContent fallback failed: {}", e))?;
-
-    let res: GeminiInteractionResponse = resp
-        .into_json()
-        .map_err(|e| format!("Failed to parse generateContent response: {}", e))?;
-
-    extract_response_text(&res)
-        .ok_or_else(|| "generateContent fallback did not contain text content".to_string())
-}
-
-fn extract_response_text(resp: &GeminiInteractionResponse) -> Option<String> {
-    if let Some(text) = &resp.output_text {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+fn parse_recommendations(
+    response: GeminiInteractionResponse,
+) -> Result<Vec<Recommendation>, String> {
+    match response.status.as_str() {
+        "completed" => {}
+        "incomplete" => {
+            return Err(
+                "Gemini stopped before completing the recommendations. Try refreshing.".into(),
+            );
         }
+        _ => return Err("Gemini could not complete the recommendations. Try refreshing.".into()),
     }
 
-    let mut step_texts = Vec::new();
-    for step in &resp.steps {
-        if step.step_type.as_deref() == Some("user_input") {
-            continue;
-        }
-        for item in &step.content {
-            if let Some(text) = &item.text {
-                if !text.is_empty() {
-                    step_texts.push(text.clone());
-                }
-            }
-        }
-    }
-    if !step_texts.is_empty() {
-        return Some(step_texts.join(""));
+    let output: String = response
+        .steps
+        .iter()
+        .filter(|step| step.step_type == "model_output")
+        .filter_map(|step| step.content.as_array())
+        .flatten()
+        .filter(|part| part["type"].as_str() == Some("text"))
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+
+    if output.trim().is_empty() {
+        return Err("Gemini returned no recommendation text. Try refreshing.".into());
     }
 
-    let mut cand_texts = Vec::new();
-    for cand in &resp.candidates {
-        if let Some(content) = &cand.content {
-            for part in &content.parts {
-                if let Some(text) = &part.text {
-                    if !text.is_empty() {
-                        cand_texts.push(text.clone());
-                    }
-                }
-            }
-        }
-    }
-    if !cand_texts.is_empty() {
-        return Some(cand_texts.join(""));
-    }
-
-    None
+    serde_json::from_str(&output).map_err(|_| {
+        "Gemini returned recommendations in an unexpected format. Try refreshing.".into()
+    })
 }
 
 #[cfg(test)]
@@ -286,49 +194,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_extract_output_text() {
-        let resp = GeminiInteractionResponse {
-            output_text: Some("Direct text".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(extract_response_text(&resp), Some("Direct text".to_string()));
+    fn requests_hydrogen_with_structured_json() {
+        let request = interaction_request("Recommend films.".into());
+        assert_eq!(request["model"], "gemini-4-hydrogen");
+        assert_eq!(request["input"], "Recommend films.");
+        assert_eq!(request["store"], false);
+        assert_eq!(request["response_format"]["mime_type"], "application/json");
+        assert_eq!(request["response_format"]["schema"]["type"], "array");
     }
 
     #[test]
-    fn test_extract_steps_text() {
-        let resp = GeminiInteractionResponse {
-            steps: vec![
-                InteractionStep {
-                    step_type: Some("model_output".to_string()),
-                    content: vec![
-                        InteractionContent {
-                            content_type: Some("text".to_string()),
-                            text: Some(r#"[{"title":"Possession"}]"#.to_string()),
-                        }
-                    ],
-                }
-            ],
-            ..Default::default()
-        };
-        assert_eq!(extract_response_text(&resp), Some(r#"[{"title":"Possession"}]"#.to_string()));
+    fn parses_only_text_from_interactions_model_output() {
+        let response = serde_json::from_value(json!({
+            "status": "completed",
+            "steps": [
+                { "type": "thought", "content": [{"type": "text", "text": "Ignore this."}] },
+                { "type": "user_input", "content": "Recommend films." },
+                { "type": "model_output", "content": [
+                    { "type": "image", "text": "Ignore this too." },
+                    { "type": "text", "text": "[{\"title\":\"Cure\",\"year\":1997," },
+                    { "type": "text", "text": "\"director\":\"Kiyoshi Kurosawa\",\"genres\":[\"Horror\"]}]" }
+                ]}
+            ]
+        })).unwrap();
+
+        let recommendations = parse_recommendations(response).unwrap();
+        assert_eq!(recommendations.len(), 1);
+        assert_eq!(recommendations[0].title, "Cure");
+        assert_eq!(recommendations[0].year, 1997);
     }
 
     #[test]
-    fn test_extract_candidates_text() {
-        let resp = GeminiInteractionResponse {
-            candidates: vec![
-                GeminiCandidate {
-                    content: Some(GeminiCandidateContent {
-                        parts: vec![
-                            GeminiCandidatePart {
-                                text: Some(r#"[{"title":"Cure"}]"#.to_string()),
-                            }
-                        ],
-                    }),
-                }
-            ],
-            ..Default::default()
-        };
-        assert_eq!(extract_response_text(&resp), Some(r#"[{"title":"Cure"}]"#.to_string()));
+    fn reports_incomplete_interactions_before_parsing_partial_text() {
+        let response = serde_json::from_value(json!({
+            "status": "incomplete",
+            "steps": [{ "type": "model_output", "content": [{ "type": "text", "text": "[" }] }]
+        }))
+        .unwrap();
+
+        assert!(parse_recommendations(response)
+            .unwrap_err()
+            .contains("stopped before completing"));
     }
 }

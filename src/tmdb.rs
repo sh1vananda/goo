@@ -6,9 +6,10 @@ const TMDB_MOVIE_BASE: &str = "https://www.themoviedb.org/movie/";
 
 pub const DEFAULT_POSTER_SIZE: &str = "w342";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TmdbClient {
     api_key: String,
+    agent: ureq::Agent,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -39,6 +40,9 @@ impl TmdbClient {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
             api_key: api_key.into(),
+            agent: ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(10))
+                .build(),
         }
     }
 
@@ -53,11 +57,12 @@ impl TmdbClient {
     pub fn get_movie(&self, id: u32) -> Result<Option<TmdbMovie>, TmdbError> {
         let url = format!("https://api.themoviedb.org/3/movie/{}", id);
         for attempt in 0..2 {
-            let request = ureq::get(&url)
+            let request = self
+                .agent
+                .get(&url)
                 .set("Accept", "application/json")
                 .set("User-Agent", "Goo/0.1.0")
-                .query("api_key", &self.api_key)
-                .timeout(std::time::Duration::from_secs(10));
+                .query("api_key", &self.api_key);
 
             match request.call() {
                 Ok(response) => {
@@ -91,13 +96,14 @@ impl TmdbClient {
         }
 
         for attempt in 0..2 {
-            let mut request = ureq::get(TMDB_SEARCH_URL)
+            let mut request = self
+                .agent
+                .get(TMDB_SEARCH_URL)
                 .set("Accept", "application/json")
                 .set("User-Agent", "Goo/0.1.0")
                 .query("api_key", &self.api_key)
                 .query("query", trimmed)
-                .query("include_adult", "false")
-                .timeout(std::time::Duration::from_secs(10));
+                .query("include_adult", "false");
 
             if let Some(year) = year {
                 request = request.query("year", &year.to_string());

@@ -1,6 +1,6 @@
-use crate::enrich::{enrich_entries, EnrichedEntry, MovieCache};
-use crate::tmdb::{TmdbClient, TmdbError};
+use crate::enrich::{lookup_movies, EnrichedEntry, MovieCache};
 use crate::read_watch_log;
+use crate::tmdb::{TmdbClient, TmdbError};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -15,6 +15,7 @@ pub struct EnrichedHistory {
     pub entries: Vec<EnrichedEntry>,
     pub cache_path: PathBuf,
     pub cache_warning: Option<String>,
+    pub metadata_interrupted: bool,
 }
 
 pub fn load_enriched_history(
@@ -22,27 +23,57 @@ pub fn load_enriched_history(
     cache_path: Option<&Path>,
     tmdb_api_key: Option<&str>,
 ) -> Result<EnrichedHistory, AppError> {
+    load_history_with_preview(
+        log_path,
+        cache_path,
+        tmdb_api_key,
+        None::<fn(Vec<EnrichedEntry>)>,
+    )
+}
+
+pub fn load_history_with_preview(
+    log_path: &Path,
+    cache_path: Option<&Path>,
+    tmdb_api_key: Option<&str>,
+    preview: Option<impl FnOnce(Vec<EnrichedEntry>)>,
+) -> Result<EnrichedHistory, AppError> {
     let cache_path = cache_path
         .map(PathBuf::from)
         .unwrap_or_else(|| default_cache_path(log_path));
-    let client = if let Some(key) = tmdb_api_key {
-        Some(TmdbClient::new(key))
-    } else {
-        TmdbClient::from_env().ok()
-    };
     let entries = read_watch_log(log_path)?;
-
     let mut cache = MovieCache::load(&cache_path);
-    let enriched = enrich_entries(entries, client.as_ref(), &mut cache)?;
-    let cache_warning = cache
-        .save(&cache_path)
-        .err()
-        .map(|error| error.to_string());
+    let mut cache_warning = None;
+    let mut metadata_interrupted = false;
+    let client = tmdb_api_key
+        .map(TmdbClient::new)
+        .or_else(|| TmdbClient::from_env().ok());
+    if let Some(client) = client {
+        let jobs = cache.missing_titles(&entries);
+        if !jobs.is_empty() {
+            if let Some(preview) = preview {
+                preview(cache.hydrate(entries.clone()));
+            }
+            let lookups = lookup_movies(jobs, |entry| {
+                client.best_match(&entry.cleaned_title, entry.release_year)
+            });
+            metadata_interrupted = lookups.interrupted;
+            if !lookups.matches.is_empty() {
+                match MovieCache::update(&cache_path, |latest| latest.apply_lookups(&lookups)) {
+                    Ok(latest) => cache = latest,
+                    Err(error) => {
+                        cache.apply_lookups(&lookups);
+                        cache_warning = Some(error.to_string());
+                    }
+                }
+            }
+        }
+    }
 
     Ok(EnrichedHistory {
-        entries: enriched,
+        entries: cache.hydrate(entries),
         cache_path,
         cache_warning,
+        metadata_interrupted,
     })
 }
 

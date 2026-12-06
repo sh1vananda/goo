@@ -1,25 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-shell";
-
-type Movie = {
-  id: number;
-  title: string;
-  original_title?: string | null;
-  overview?: string | null;
-  release_date?: string | null;
-  poster_path?: string | null;
-};
-
-type EnrichedEntry = {
-  watched_at?: string | null;
-  raw_title: string;
-  cleaned_title: string;
-  release_year?: number | null;
-  movie?: Movie | null;
-  tmdb_url?: string | null;
-  poster_url?: string | null;
-};
+import { groupHistory, releaseYear, type EnrichedEntry } from "./history";
+import { useHistory } from "./useHistory";
 
 type Recommendation = {
   title: string;
@@ -55,15 +38,11 @@ type SettingsInput = {
   manual_exclusions?: string[] | null;
 };
 
-type HistoryPayload = {
-  entries: EnrichedEntry[];
-  cache_warning?: string | null;
-};
-
-type GroupedEntry = {
-  entry: EnrichedEntry;
-  watch_dates: string[];
-};
+const watchDateFormat = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+});
 
 function formatDate(value?: string | null) {
   if (!value) {
@@ -73,19 +52,7 @@ function formatDate(value?: string | null) {
   if (Number.isNaN(parsed.getTime())) {
     return value;
   }
-  return parsed.toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
-}
-
-function releaseYear(value?: string | null) {
-  if (!value) {
-    return null;
-  }
-  const year = value.slice(0, 4);
-  return /^\d{4}$/.test(year) ? year : null;
+  return watchDateFormat.format(parsed);
 }
 
 function normalizeSetting(value: string | null | undefined) {
@@ -108,16 +75,6 @@ function resolveSetting(
   return fallback;
 }
 
-function formatWatchDates(values: string[]) {
-  if (values.length === 0) {
-    return { text: "Date unknown", full: "" };
-  }
-  // Only display the most recent date
-  const latest = values[values.length - 1];
-  const text = formatDate(latest);
-  return { text, full: text };
-}
-
 function isTauriRuntime() {
   return typeof window !== "undefined" && Boolean((window as any).__TAURI__);
 }
@@ -132,10 +89,8 @@ async function openExternalLink(url: string) {
 }
 
 export default function App() {
-  const [entries, setEntries] = useState<EnrichedEntry[]>([]);
-  const [warning, setWarning] = useState<string | null>(null);
+  const { entries, status, cacheWarning, metadataInterrupted, error: historyError, refresh, updateManualMatch } = useHistory();
   const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<"loading" | "idle" | "error">("loading");
   const [logPath, setLogPath] = useState("");
   const [cachePath, setCachePath] = useState("");
   const [tmdbApiKey, setTmdbApiKey] = useState("");
@@ -151,6 +106,7 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showRecsModal, setShowRecsModal] = useState(false);
   const [busyAction, setBusyAction] = useState<"delete-log" | "delete-entry" | "get-recs" | null>(null);
+  const [recommendationsError, setRecommendationsError] = useState<string | null>(null);
   const [activeMenuKey, setActiveMenuKey] = useState<string | null>(null);
 
   useEffect(() => {
@@ -197,12 +153,12 @@ export default function App() {
     manual_exclusions: overrides?.manual_exclusions !== undefined ? overrides.manual_exclusions : manualExclusions,
   });
 
-  const saveExclusions = async (exclusions: string[]) => {
+  const saveExclusions = async (exclusions: string[], settings?: AppSettings) => {
     try {
       await invoke("save_settings", {
         settings: {
-          log_path: normalizeSetting(logPath),
-          cache_path: normalizeSetting(cachePath),
+          log_path: normalizeSetting(resolveSetting(settings, "log_path", logPath)),
+          cache_path: normalizeSetting(resolveSetting(settings, "cache_path", cachePath)),
           manual_exclusions: exclusions,
         },
       });
@@ -216,29 +172,18 @@ export default function App() {
     await invoke("save_settings", { settings: payload });
   };
 
-  const loadHistory = async (overrides?: Partial<AppSettings>) => {
-    setStatus("loading");
+  const loadHistory = (overrides?: Partial<AppSettings>) => {
     setError(null);
-    const settingsPayload = buildSettingsPayload(overrides);
-    try {
-      const payload = await invoke<HistoryPayload>("load_history", {
-        logPath: settingsPayload.log_path,
-        cachePath: settingsPayload.cache_path,
-        tmdbApiKey: settingsPayload.tmdb_api_key,
-      });
-      setEntries(payload.entries ?? []);
-      setWarning(payload.cache_warning ?? null);
-      setStatus("idle");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      setStatus("error");
-    }
+    return refresh({
+      logPath: normalizeSetting(resolveSetting(overrides, "log_path", logPath)),
+      cachePath: normalizeSetting(resolveSetting(overrides, "cache_path", cachePath)),
+      tmdbApiKey: normalizeSetting(tmdbApiKey),
+    });
   };
 
   const getRecommendations = async () => {
     setBusyAction("get-recs");
-    setError(null);
+    setRecommendationsError(null);
     try {
       // Merge log titles and manual exclusions for AI
       const logTitles = Array.from(new Set(entries.map(e => e.cleaned_title)));
@@ -257,7 +202,7 @@ export default function App() {
       localStorage.setItem("goo_recommendations", JSON.stringify(recs));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      setError(message);
+      setRecommendationsError(message);
     } finally {
       setBusyAction(null);
     }
@@ -286,27 +231,16 @@ export default function App() {
     if (isNaN(tmdbId)) return;
 
     try {
+      const paths = { logPath: normalizeSetting(logPath), cachePath: normalizeSetting(cachePath) };
       const updated = await invoke<EnrichedEntry>("set_manual_tmdb_id", {
-        logPath: normalizeSetting(logPath),
-        cachePath: normalizeSetting(cachePath),
+        ...paths,
         cleanedTitle: entry.cleaned_title,
         releaseYear: entry.release_year ?? null,
         tmdbId,
         tmdbApiKey: normalizeSetting(tmdbApiKey) || null,
       });
 
-      setEntries((prev) =>
-        prev.map((item) =>
-          item.cleaned_title === entry.cleaned_title && item.release_year === entry.release_year
-            ? {
-                ...item,
-                movie: updated.movie,
-                poster_url: updated.poster_url,
-                tmdb_url: updated.tmdb_url,
-              }
-            : item
-        )
-      );
+      updateManualMatch(updated, paths);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       window.alert(`Failed to link TMDB ID: ${msg}`);
@@ -314,9 +248,11 @@ export default function App() {
   };
 
   useEffect(() => {
+    let cancelled = false;
     const init = async () => {
       try {
         const settings = await invoke<AppSettings>("load_settings");
+        if (cancelled) return;
         setLogPath(settings.log_path ?? "");
         setCachePath(settings.cache_path ?? "");
         setTmdbKeyPresent(Boolean(settings.tmdb_key_present));
@@ -346,43 +282,22 @@ export default function App() {
           setRawExclusionText(merged.join(", "));
           localStorage.setItem("goo_manual_exclusions", JSON.stringify(merged));
           if (backendExclusions.length !== merged.length) {
-            void saveExclusions(merged);
+            void saveExclusions(merged, settings);
           }
         }
 
         await loadHistory(settings);
       } catch {
-        await loadHistory();
+        if (!cancelled) await loadHistory();
       }
     };
     void init();
+    return () => { cancelled = true; };
   }, []);
 
-  const items = useMemo(() => {
-    const byKey = new Map<string, GroupedEntry>();
-    const order: string[] = [];
-    const reversed = entries.slice().reverse();
-    reversed.forEach(entry => {
-      const year = entry.release_year ?? releaseYear(entry.movie?.release_date ?? null);
-      const key = `${entry.cleaned_title.toLowerCase()}${year ? `|${year}` : ""}`;
-      const existing = byKey.get(key);
-      if (existing) {
-        // Rewatch: replace the date with the more recent one
-        const watched = entry.watched_at;
-        if (watched) {
-          existing.watch_dates = [watched];
-        }
-        return;
-      }
-      const watched = entry.watched_at;
-      byKey.set(key, {
-        entry,
-        watch_dates: watched ? [watched] : [],
-      });
-      order.push(key);
-    });
-    return order.map(key => byKey.get(key)).filter(Boolean) as GroupedEntry[];
-  }, [entries]);
+  const items = useMemo(() => groupHistory(entries), [entries]);
+  const refreshingHistory = status === "loading" || status === "metadata";
+  const visibleError = error ?? historyError;
 
   return (
     <div className="page">
@@ -415,7 +330,7 @@ export default function App() {
           <button
             className="icon-button"
             onClick={() => loadHistory()}
-            disabled={status === "loading"}
+            disabled={refreshingHistory}
             title="Refresh History"
           >
             <svg
@@ -425,7 +340,7 @@ export default function App() {
               fill="none"
               stroke="currentColor"
               strokeWidth="2"
-              className={status === "loading" ? "spin" : ""}
+              className={refreshingHistory ? "spin" : ""}
             >
               <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2" />
             </svg>
@@ -578,7 +493,6 @@ export default function App() {
                       .catch(err => {
                         const message = err instanceof Error ? err.message : String(err);
                         setError(message);
-                        setStatus("error");
                       });
                   }}
                 >
@@ -601,7 +515,6 @@ export default function App() {
                   } catch (err) {
                     const message = err instanceof Error ? err.message : String(err);
                     setError(message);
-                    setStatus("error");
                   } finally {
                     setBusyAction(null);
                   }
@@ -636,7 +549,6 @@ export default function App() {
                     .catch(err => {
                       const message = err instanceof Error ? err.message : String(err);
                       setError(message);
-                      setStatus("error");
                     });
                 }}
               >
@@ -647,21 +559,19 @@ export default function App() {
         </div>
       )}
 
-      {warning && <div className="banner warning">Cache: {warning}</div>}
-      {error && (
+      {cacheWarning && <div className="banner warning">Cache: {cacheWarning}</div>}
+      {metadataInterrupted && (
+        <div className="banner warning" role="status">Some TMDB details could not be loaded. Refresh to try again.</div>
+      )}
+      {visibleError && (
         <div className="banner error">
-          {error}
-          {error.toLowerCase().includes("tmdb") && (
+          {visibleError}
+          {visibleError.toLowerCase().includes("tmdb") && (
             <span className="hint">
               Set a key in Settings or via TMDB_API_KEY.
             </span>
           )}
-          {error.toLowerCase().includes("gemini") && (
-            <span className="hint">
-              Set or update your Gemini key in Settings or via GEMINI_API_KEY.
-            </span>
-          )}
-          {error.toLowerCase().includes("nim") && (
+          {visibleError.toLowerCase().includes("nim") && (
             <span className="hint">
               Set or update your NVIDIA key in Settings or via NVIDIA_API_KEY.
             </span>
@@ -684,7 +594,7 @@ export default function App() {
                     <span className="curating">
                       Curating insights via {aiProvider === "nim" ? "NVIDIA NIM" : "Google Gemini"}...
                     </span>
-                  ) : recommendations.length === 0 ? (
+                  ) : recommendations.length === 0 && !recommendationsError ? (
                     <span>Add to your history for new insights.</span>
                   ) : null}
                 </div>
@@ -713,6 +623,9 @@ export default function App() {
                 </button>
               </div>
             </div>
+            {recommendationsError && (
+              <div className="banner error" role="alert">{recommendationsError}</div>
+            )}
 
             <div className="recs-layout">
               <aside className="recs-sidebar">
@@ -811,13 +724,10 @@ export default function App() {
       )}
 
       <section className="grid">
-        {items.map((item, index) => {
+        {items.map((item) => {
           const entry = item.entry;
           const title = entry.movie?.title ?? entry.cleaned_title;
           const year = entry.release_year ?? releaseYear(entry.movie?.release_date ?? null);
-          const dateInfo = formatWatchDates(item.watch_dates);
-          const dateTitle = dateInfo.full !== dateInfo.text ? dateInfo.full : undefined;
-          const dateTooltip = dateTitle ?? undefined;
           const tmdbLink =
             entry.tmdb_url ??
             `https://www.themoviedb.org/search?query=${encodeURIComponent(
@@ -825,11 +735,11 @@ export default function App() {
             )}`;
           const poster = entry.poster_url ?? null;
 
-          const menuKey = `${entry.cleaned_title}-${entry.release_year ?? "unknown"}-${index}`;
+          const menuKey = item.key;
           const isMenuOpen = activeMenuKey === menuKey;
 
           return (
-            <article className={`card ${isMenuOpen ? "menu-open" : ""}`} key={`${entry.raw_title}-${index}`}>
+            <article className={`card ${isMenuOpen ? "menu-open" : ""}`} key={item.key}>
               <div className="poster-container">
                 <a
                   className="poster"
@@ -842,7 +752,7 @@ export default function App() {
                   }}
                 >
                   {poster ? (
-                    <img src={poster} alt={`${title} poster`} loading="lazy" />
+                    <img src={poster} alt={`${title} poster`} loading="lazy" decoding="async" />
                   ) : (
                     <div className="poster-fallback">
                       <span>{title}</span>
@@ -970,12 +880,7 @@ export default function App() {
                   {year && <span className="badge">{year}</span>}
                 </div>
                 <div className="meta">
-                  <span
-                    className={dateTooltip ? "meta-item tooltip" : "meta-item"}
-                    data-tooltip={dateTooltip}
-                  >
-                    {dateInfo.text}
-                  </span>
+                  <span className="meta-item">{formatDate(item.watchedAt)}</span>
                 </div>
               </div>
             </article>

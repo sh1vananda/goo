@@ -37,7 +37,7 @@ A minimal VLC watch history tracker that automatically logs your viewing activit
 ## Prerequisites
 
 - **VLC Media Player**: For automatic logging
-- **Rust**: `cargo` toolchain for building
+- **Rust**: Rust 1.89 or newer with Cargo
 - **Node.js**: For the Tauri frontend
 - **TMDB API Key**: [Get one here](https://www.themoviedb.org/settings/api) (free)
 

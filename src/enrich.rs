@@ -1,8 +1,15 @@
 use crate::tmdb::{TmdbClient, TmdbError, TmdbMovie, DEFAULT_POSTER_SIZE};
 use crate::WatchEntry;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const LOOKUP_WORKERS: usize = 4;
+const MISS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EnrichedEntry {
@@ -18,6 +25,8 @@ pub struct EnrichedEntry {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct MovieCache {
     entries: HashMap<String, Option<TmdbMovie>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    misses: HashMap<String, u64>,
 }
 
 impl MovieCache {
@@ -26,20 +35,171 @@ impl MovieCache {
             return Self::default();
         };
         let mut cache: Self = serde_json::from_str(&content).unwrap_or_default();
-        // Evict negative entries on load so unmatched/poisoned entries are re-queried
+        // Legacy misses have no timestamps and should be retried.
         cache.entries.retain(|_, v| v.is_some());
         cache
     }
 
+    pub fn store_manual(
+        path: &Path,
+        title: &str,
+        year: Option<i32>,
+        movie: TmdbMovie,
+    ) -> io::Result<()> {
+        Self::update(path, |cache| {
+            cache.set_entry(title, year, movie);
+            true
+        })
+        .map(|_| ())
+    }
+
     pub fn set_entry(&mut self, title: &str, year: Option<i32>, movie: TmdbMovie) {
         let key = cache_key(title, year);
+        self.misses.remove(&key);
         self.entries.insert(key, Some(movie));
     }
 
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+    pub fn save(&self, path: &Path) -> io::Result<()> {
         let data = serde_json::to_string(self)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        std::fs::write(path, data)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let temporary = path.with_added_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&temporary, data)
+            .and_then(|()| fs::rename(&temporary, path))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&temporary);
+            })
+    }
+
+    pub(crate) fn update(
+        path: &Path,
+        apply: impl FnOnce(&mut MovieCache) -> bool,
+    ) -> io::Result<Self> {
+        // Lock a separate file so replacing the cache leaves the lock intact.
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_added_extension("lock"))?;
+        lock.lock()?;
+        let mut cache = Self::load(path);
+        if apply(&mut cache) {
+            cache.save(path)?;
+        }
+        Ok(cache)
+    }
+
+    pub(crate) fn hydrate(&self, entries: Vec<WatchEntry>) -> Vec<EnrichedEntry> {
+        entries
+            .into_iter()
+            .map(|entry| {
+                let key = cache_key(&entry.cleaned_title, entry.release_year);
+                let movie = self.entries.get(&key).and_then(Clone::clone);
+                EnrichedEntry::from_watch(entry, movie)
+            })
+            .collect()
+    }
+
+    pub(crate) fn missing_titles<'a>(
+        &self,
+        entries: &'a [WatchEntry],
+    ) -> Vec<(String, &'a WatchEntry)> {
+        let now = epoch_seconds();
+        let mut seen = HashSet::new();
+        entries
+            .iter()
+            .rev()
+            .filter(|entry| !entry.cleaned_title.trim().is_empty())
+            .filter_map(|entry| {
+                let key = cache_key(&entry.cleaned_title, entry.release_year);
+                if self.entries.contains_key(&key) || self.recent_miss(&key, now) {
+                    return None;
+                }
+                seen.insert(key.clone()).then_some((key, entry))
+            })
+            .collect()
+    }
+
+    fn recent_miss(&self, key: &str, now: u64) -> bool {
+        self.misses
+            .get(key)
+            .is_some_and(|&checked_at| now >= checked_at && now - checked_at < MISS_TTL.as_secs())
+    }
+
+    pub(crate) fn apply_lookups(&mut self, lookups: &MovieLookups) -> bool {
+        let now = epoch_seconds();
+        let previous_misses = self.misses.len();
+        self.misses.retain(|_, &mut checked_at| {
+            now >= checked_at && now - checked_at < MISS_TTL.as_secs()
+        });
+        let mut changed = self.misses.len() != previous_misses;
+        for (key, movie) in &lookups.matches {
+            // A manual match may have been saved while requests were in flight.
+            if self.entries.contains_key(key) {
+                continue;
+            }
+            if let Some(movie) = movie {
+                self.misses.remove(key);
+                self.entries.insert(key.clone(), Some(movie.clone()));
+            } else if !self.recent_miss(key, now) {
+                self.misses.insert(key.clone(), now);
+            } else {
+                continue;
+            }
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(crate) struct MovieLookups {
+    pub(crate) matches: Vec<(String, Option<TmdbMovie>)>,
+    pub(crate) interrupted: bool,
+}
+
+pub(crate) fn lookup_movies(
+    jobs: Vec<(String, &WatchEntry)>,
+    lookup: impl Fn(&WatchEntry) -> Result<Option<TmdbMovie>, TmdbError> + Sync,
+) -> MovieLookups {
+    let next_job = AtomicUsize::new(0);
+    let interrupted = AtomicBool::new(false);
+    let matches = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..LOOKUP_WORKERS.min(jobs.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut found = Vec::new();
+                    while !interrupted.load(Ordering::Relaxed) {
+                        let index = next_job.fetch_add(1, Ordering::Relaxed);
+                        let Some((key, entry)) = jobs.get(index) else {
+                            break;
+                        };
+                        match lookup(entry) {
+                            Ok(movie) => found.push((key.clone(), movie)),
+                            Err(_) => {
+                                interrupted.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    found
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("TMDB worker panicked"))
+            .collect()
+    });
+    MovieLookups {
+        matches,
+        interrupted: interrupted.into_inner(),
     }
 }
 
@@ -48,36 +208,13 @@ pub fn enrich_entries(
     client: Option<&TmdbClient>,
     cache: &mut MovieCache,
 ) -> Result<Vec<EnrichedEntry>, TmdbError> {
-    let mut enriched = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let key = cache_key(&entry.cleaned_title, entry.release_year);
-        let movie = if key.is_empty() {
-            None
-        } else if let Some(cached) = cache.entries.get(&key) {
-            cached.clone()
-        } else if let Some(client) = client {
-            match client.best_match(&entry.cleaned_title, entry.release_year) {
-                Ok(Some(movie)) => {
-                    cache.entries.insert(key, Some(movie.clone()));
-                    Some(movie)
-                }
-                Ok(None) => {
-                    // Confirmed absent on TMDB: cache negative result
-                    cache.entries.insert(key, None);
-                    None
-                }
-                Err(_) => {
-                    // Network failure, timeout, or rate-limit: do NOT poison cache with None
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        enriched.push(EnrichedEntry::from_watch(entry, movie));
+    if let Some(client) = client {
+        let lookups = lookup_movies(cache.missing_titles(&entries), |entry| {
+            client.best_match(&entry.cleaned_title, entry.release_year)
+        });
+        cache.apply_lookups(&lookups);
     }
-    Ok(enriched)
+    Ok(cache.hydrate(entries))
 }
 
 fn cache_key(title: &str, year: Option<i32>) -> String {
@@ -127,5 +264,91 @@ mod tests {
         assert_eq!(enriched[0].tmdb_url, None);
         // Cache must NOT be polluted with negative entries when client is absent
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn deduplicates_recent_rewatches_and_distinguishes_release_years() {
+        let entries = [
+            crate::parse_log_line("2026-01-01T00:00:00Z|Cure.1997.mkv").unwrap(),
+            crate::parse_log_line("2026-01-02T00:00:00Z|Cure.2024.mkv").unwrap(),
+            crate::parse_log_line("2026-01-03T00:00:00Z|cure.1997.mkv").unwrap(),
+        ];
+        let cache = MovieCache::default();
+        let jobs = cache.missing_titles(&entries);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].0, "cure|1997");
+        assert_eq!(jobs[0].1.watched_at, entries[2].watched_at);
+        assert_eq!(jobs[1].0, "cure|2024");
+    }
+
+    #[test]
+    fn reloads_timed_misses_and_preserves_concurrent_manual_links() -> io::Result<()> {
+        let test_dir = std::env::temp_dir().join(format!(
+            "goo-cache-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&test_dir)?;
+        let cache_path = test_dir.join("cache.json");
+        let movie = |id| TmdbMovie {
+            id,
+            title: "Cure".to_owned(),
+            original_title: None,
+            overview: None,
+            release_date: None,
+            poster_path: None,
+        };
+        fs::write(&cache_path, r#"{"entries":{"unknown":null}}"#)?;
+        MovieCache::store_manual(&cache_path, "Cure", Some(1997), movie(1))?;
+        MovieCache::update(&cache_path, |cache| {
+            cache.apply_lookups(&MovieLookups {
+                matches: vec![
+                    ("cure|1997".into(), Some(movie(2))),
+                    ("unknown".into(), None),
+                ],
+                interrupted: false,
+            })
+        })?;
+        let mut cache = MovieCache::load(&cache_path);
+        let entries = [
+            crate::parse_log_line("Cure.1997.mkv").unwrap(),
+            crate::parse_log_line("Unknown.mkv").unwrap(),
+        ];
+        assert_eq!(cache.entries["cure|1997"].as_ref().unwrap().id, 1);
+        assert!(cache.missing_titles(&entries).is_empty());
+
+        cache
+            .misses
+            .insert("unknown".into(), epoch_seconds() - MISS_TTL.as_secs());
+        let jobs = cache.missing_titles(&entries);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].0, "unknown");
+        fs::remove_file(cache_path.with_added_extension("lock"))?;
+        fs::remove_file(&cache_path)?;
+        fs::remove_dir(test_dir)
+    }
+
+    #[test]
+    fn stops_the_lookup_queue_after_a_provider_failure() {
+        let entries: Vec<_> = (0..32)
+            .map(|index| WatchEntry {
+                watched_at: None,
+                raw_title: String::new(),
+                cleaned_title: format!("Film {index}"),
+                release_year: None,
+            })
+            .collect();
+        let cache = MovieCache::default();
+        let attempts = AtomicUsize::new(0);
+        let results = lookup_movies(cache.missing_titles(&entries), |_| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err(TmdbError::MissingApiKey)
+        });
+        assert!(results.interrupted);
+        assert!(results.matches.is_empty());
+        assert!((1..=LOOKUP_WORKERS).contains(&attempts.into_inner()));
     }
 }

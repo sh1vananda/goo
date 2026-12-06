@@ -62,6 +62,9 @@ fn run_enrich(mut args: impl Iterator<Item = String>) {
     if let Some(warning) = history.cache_warning.as_deref() {
         eprintln!("Cache warning: {warning}");
     }
+    if history.metadata_interrupted {
+        eprintln!("Some TMDB details could not be loaded. Try again later.");
+    }
 
     match serde_json::to_string(&history.entries) {
         Ok(payload) => println!("{payload}"),

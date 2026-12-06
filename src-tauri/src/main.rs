@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 struct HistoryPayload {
     entries: Vec<goo::enrich::EnrichedEntry>,
     cache_warning: Option<String>,
+    metadata_interrupted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -51,6 +52,7 @@ async fn load_history(
     log_path: Option<String>,
     cache_path: Option<String>,
     tmdb_api_key: Option<String>,
+    preview: tauri::ipc::Channel<Vec<goo::enrich::EnrichedEntry>>,
 ) -> Result<HistoryPayload, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let settings = read_settings();
@@ -63,12 +65,20 @@ async fn load_history(
 
         let cache_path = cache_path.as_deref().map(Path::new);
         let api_key = api_key.as_deref();
-        let history =
-            goo::app::load_enriched_history(&log_path, cache_path, api_key).map_err(|err| err.to_string())?;
+        let history = goo::app::load_history_with_preview(
+            &log_path,
+            cache_path,
+            api_key,
+            Some(|entries| {
+                let _ = preview.send(entries);
+            }),
+        )
+        .map_err(|err| err.to_string())?;
 
         Ok(HistoryPayload {
             entries: history.entries,
             cache_warning: history.cache_warning,
+            metadata_interrupted: history.metadata_interrupted,
         })
     })
     .await
@@ -260,7 +270,7 @@ fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_manual_tmdb_id(
+async fn set_manual_tmdb_id(
     log_path: Option<String>,
     cache_path: Option<String>,
     cleaned_title: String,
@@ -268,40 +278,43 @@ fn set_manual_tmdb_id(
     tmdb_id: u32,
     tmdb_api_key: Option<String>,
 ) -> Result<goo::enrich::EnrichedEntry, String> {
-    let settings = read_settings();
-    let log_path = resolve_log_path(log_path.or(settings.log_path))?;
-    let cache_path = cache_path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| goo::app::default_cache_path(&log_path));
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = read_settings();
+        let log_path = resolve_log_path(log_path.or(settings.log_path))?;
+        let cache_path = cache_path
+            .or(settings.cache_path)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| goo::app::default_cache_path(&log_path));
 
-    let api_key = tmdb_api_key
-        .and_then(normalize_key)
-        .or_else(read_tmdb_key)
-        .or_else(|| std::env::var("TMDB_API_KEY").ok().and_then(normalize_key))
-        .ok_or_else(|| "TMDB API key required to link movie ID. Set it in Settings.".to_string())?;
+        let api_key = tmdb_api_key
+            .and_then(normalize_key)
+            .or_else(read_tmdb_key)
+            .or_else(|| std::env::var("TMDB_API_KEY").ok().and_then(normalize_key))
+            .ok_or_else(|| "TMDB API key required to link movie ID. Set it in Settings.".to_string())?;
 
-    let client = goo::tmdb::TmdbClient::new(api_key);
-    let movie = client
-        .get_movie(tmdb_id)
-        .map_err(|e| format!("Failed to fetch movie from TMDB: {}", e))?
-        .ok_or_else(|| format!("Movie with TMDB ID {} not found on TMDB.", tmdb_id))?;
+        let client = goo::tmdb::TmdbClient::new(api_key);
+        let movie = client
+            .get_movie(tmdb_id)
+            .map_err(|e| format!("Failed to fetch movie from TMDB: {e}"))?
+            .ok_or_else(|| format!("Movie with TMDB ID {tmdb_id} not found on TMDB."))?;
 
-    let mut cache = goo::enrich::MovieCache::load(&cache_path);
-    cache.set_entry(&cleaned_title, release_year, movie.clone());
-    let _ = cache.save(&cache_path);
+        let poster_url = movie.poster_url(goo::tmdb::DEFAULT_POSTER_SIZE);
+        let tmdb_url = Some(movie.tmdb_url());
+        goo::enrich::MovieCache::store_manual(&cache_path, &cleaned_title, release_year, movie.clone())
+            .map_err(|e| format!("Could not save the TMDB match: {e}"))?;
 
-    let poster_url = movie.poster_url(goo::tmdb::DEFAULT_POSTER_SIZE);
-    let tmdb_url = Some(movie.tmdb_url());
-
-    Ok(goo::enrich::EnrichedEntry {
-        watched_at: None,
-        raw_title: cleaned_title.clone(),
-        cleaned_title,
-        release_year,
-        movie: Some(movie),
-        tmdb_url,
-        poster_url,
+        Ok(goo::enrich::EnrichedEntry {
+            watched_at: None,
+            raw_title: cleaned_title.clone(),
+            cleaned_title,
+            release_year,
+            movie: Some(movie),
+            tmdb_url,
+            poster_url,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn resolve_log_path(arg: Option<String>) -> Result<PathBuf, String> {
