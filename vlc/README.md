@@ -26,11 +26,10 @@ This runs in the background every time VLC starts with no manual activation.
 2. Set verbosity to `2` (or Debug).
 3. You should see messages like:
    ```
-   lua interface: goo_logger_intf: starting...
-   lua interface: goo_logger_intf: logging to C:\Users\...\vlc\.goo_watch_log.txt
-   lua interface: goo_logger_intf: activated and logging to ...
+   lua interface: goo_logger_intf: watching playback; log path = C:\Users\...\vlc\.goo_watch_log.txt
    ```
-4. Play a video — you should see it logged in the file.
+4. Play a video and confirm one entry appears. Pause and resume, then confirm there is still one entry.
+5. Stop playback for at least a second and play the same file again. A second entry should appear.
 
 ## Troubleshooting
 
@@ -63,3 +62,5 @@ Example:
 - The default log file is `.goo_watch_log.txt` in VLC's user data directory.
 - To change the log path, edit `LOG_PATH` near the top of `goo_logger_intf.lua`.
 - The script polls every 1 second for playback changes.
+- If the log is temporarily unwritable, pending plays are retried in order while VLC is running.
+- Run the replay and write-recovery regression fixture with `lua vlc/test_goo_logger.lua` from the repository root.

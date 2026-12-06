@@ -7,8 +7,10 @@ local LOG_PATH = nil  -- nil = auto-detect, or set a fixed path like "C:\\logs\\
 local POLL_INTERVAL_US = 1000000  -- 1 second in microseconds
 
 -- State
-local last_uri = nil
-local log_file_ok = false
+local active_uri, active_item_id
+local pending = {}
+local first_pending, last_pending = 1, 0
+local write_failed = false
 
 -- Utility functions
 local function get_log_path()
@@ -37,24 +39,22 @@ local function get_log_path()
     return base .. ".goo_watch_log.txt"
 end
 
+local log_path = get_log_path()
+
 local function write_log(line)
-    local path = get_log_path()
-    local file, err = io.open(path, "a")
+    local file, err = io.open(log_path, "a")
     if not file then
-        vlc.msg.err("goo_logger_intf: cannot open " .. path .. ": " .. tostring(err))
-        return false
+        return nil, err
     end
-    file:write(line .. "\n")
-    file:close()
-    return true
+    local written, write_error = file:write(line, "\n")
+    local closed, close_error = file:close()
+    if not written then
+        return nil, write_error
+    end
+    return closed, close_error
 end
 
 local function get_current_uri()
-    local input = vlc.object.input()
-    if not input then
-        return nil
-    end
-    
     local item = vlc.input.item()
     if not item then
         return nil
@@ -99,10 +99,13 @@ local function is_video_media(uri)
     return false
 end
 
-local function log_current_media()
-    -- Check if something is playing
-    local input = vlc.object.input()
-    if not input then
+local function observe_playback()
+    local status = vlc.playlist.status()
+    if status == "stopped" then
+        active_uri, active_item_id = nil, nil
+        return
+    end
+    if status ~= "playing" or not vlc.object.input() then
         return
     end
     
@@ -111,54 +114,46 @@ local function log_current_media()
         return
     end
     
-    -- Only log if URI changed
-    if uri == last_uri then
+    local item_id = vlc.playlist.current()
+    if uri == active_uri and item_id == active_item_id then
         return
     end
-    
-    -- Skip internal/special URIs
-    if uri:match("^vlc://") or uri == "__activated__" then
+    active_uri, active_item_id = uri, item_id
+
+    if uri:match("^vlc://") or not is_video_media(uri) then
         return
     end
 
-    -- Skip non-video files (audio tracks, playlists, etc.)
-    if not is_video_media(uri) then
-        return
-    end
-    
-    last_uri = uri
     local timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
-    local entry = timestamp .. "|" .. uri
-    
-    if write_log(entry) then
-        vlc.msg.info("goo_logger_intf: logged " .. uri)
-    end
+    last_pending = last_pending + 1
+    pending[last_pending] = { uri = uri, line = timestamp .. "|" .. uri }
 end
 
--- Main script execution
-vlc.msg.info("goo_logger_intf: script loaded, starting...")
-
--- Test log file access
-local test_path = get_log_path()
-vlc.msg.info("goo_logger_intf: log path = " .. test_path)
-
-local test_file = io.open(test_path, "a")
-if test_file then
-    test_file:close()
-    vlc.msg.info("goo_logger_intf: log file is writable")
-    log_file_ok = true
-else
-    vlc.msg.err("goo_logger_intf: cannot write to log file!")
-end
-
--- Main polling loop
-vlc.msg.info("goo_logger_intf: entering main loop")
-while true do
-    if log_file_ok then
-        local ok, err = pcall(log_current_media)
-        if not ok then
-            vlc.msg.err("goo_logger_intf: error in log_current_media: " .. tostring(err))
+local function poll_playback()
+    observe_playback()
+    while first_pending <= last_pending do
+        local play = pending[first_pending]
+        local saved, err = write_log(play.line)
+        if not saved then
+            if not write_failed then
+                vlc.msg.err("goo_logger_intf: cannot append to " .. log_path .. ": " .. tostring(err) .. "; will retry")
+            end
+            write_failed = true
+            return
         end
+        write_failed = false
+        pending[first_pending] = nil
+        first_pending = first_pending + 1
+        vlc.msg.info("goo_logger_intf: logged " .. play.uri)
+    end
+    first_pending, last_pending = 1, 0
+end
+
+vlc.msg.info("goo_logger_intf: watching playback; log path = " .. log_path)
+while true do
+    local ok, err = pcall(poll_playback)
+    if not ok then
+        vlc.msg.err("goo_logger_intf: error while polling playback: " .. tostring(err))
     end
     vlc.misc.mwait(vlc.misc.mdate() + POLL_INTERVAL_US)
 end
