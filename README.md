@@ -247,6 +247,18 @@ cd frontend && npm run dev
 cd src-tauri && cargo tauri dev
 ```
 
+### Windows performance baseline
+
+With Node.js 22 or newer, build the frontend and run the benchmark from the repository root.
+
+```powershell
+npm --prefix frontend run build
+node scripts/perf-baseline.mjs prepare
+node scripts/perf-baseline.mjs run
+```
+
+The benchmark runs three trials per scenario in a release build using isolated WebView2 profiles and local Gemini and TMDB fixtures. It measures launch to the first history frame, refresh to completion, time to the first recommendation cards, artwork decoding, and request counts. It also times the native history loader before IPC serialization. Results and synthetic profiles are written to `target/perf-baseline/runs`. The harness uses synthetic records and API keys.
+
 ## License
 
 MIT
