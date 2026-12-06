@@ -1,8 +1,10 @@
-use crate::nim::{EnrichedRecommendation, Recommendation};
+use crate::recommendations::{
+    enrich_recommendations, filter_recommendations, EnrichedRecommendation, Recommendation,
+};
 use crate::tmdb::TmdbClient;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::time::Duration;
 
 const GEMINI_INTERACTIONS_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/interactions";
@@ -54,6 +56,14 @@ pub fn get_recommendations(
     exclusion_list: Vec<String>,
     tmdb_client: Option<&TmdbClient>,
 ) -> Result<Vec<EnrichedRecommendation>, String> {
+    let recommendations = generate_recommendations(api_key, exclusion_list)?;
+    Ok(enrich_recommendations(recommendations, tmdb_client))
+}
+
+pub fn generate_recommendations(
+    api_key: &str,
+    exclusion_list: Vec<String>,
+) -> Result<Vec<Recommendation>, String> {
     let exclusion_str = json!(exclusion_list);
 
     let prompt = format!(
@@ -82,11 +92,41 @@ Curate 5 films from the darkest, most formally daring corners of world cinema th
         exclusions = exclusion_str,
     );
 
+    let mut recommendations = request_recommendations(api_key, prompt, Duration::from_secs(60))?;
+    filter_recommendations(&mut recommendations, exclusion_list);
+    if recommendations.is_empty() {
+        return Err("Gemini returned no new film titles. Try refreshing recommendations.".into());
+    }
+    Ok(recommendations)
+}
+
+pub fn test_model(api_key: &str) -> Result<String, String> {
+    let recommendations = request_recommendations(
+        api_key,
+        "Return exactly one film in the requested JSON format. Use Cure (1997), directed by Kiyoshi Kurosawa, with genre Horror.".into(),
+        Duration::from_secs(20),
+    )?;
+    if !recommendations
+        .iter()
+        .any(|film| film.title.eq_ignore_ascii_case("Cure") && film.year == 1997)
+    {
+        return Err("Gemini responded, but the film did not match the connection test.".into());
+    }
+    Ok(format!(
+        "{GEMINI_MODEL} returned a valid film recommendation."
+    ))
+}
+
+fn request_recommendations(
+    api_key: &str,
+    prompt: String,
+    timeout: Duration,
+) -> Result<Vec<Recommendation>, String> {
     let response = ureq::post(GEMINI_INTERACTIONS_URL)
         .set("x-goog-api-key", api_key)
         .set("Api-Revision", API_REVISION)
         .set("Content-Type", "application/json")
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(timeout)
         .send_json(interaction_request(prompt));
 
     let response = match response {
@@ -97,7 +137,7 @@ Curate 5 films from the darkest, most formally daring corners of world cinema th
                 return Err("Gemini request failed: Invalid API key. Please check your Gemini API key in Settings or via GEMINI_API_KEY.".to_string());
             } else {
                 return Err(format!(
-                    "Gemini rejected the recommendation request for {GEMINI_MODEL} (HTTP 400)."
+                    "Gemini rejected the request for {GEMINI_MODEL} (HTTP 400)."
                 ));
             }
         }
@@ -121,40 +161,7 @@ Curate 5 films from the darkest, most formally daring corners of world cinema th
     let interaction = response
         .into_json()
         .map_err(|_| "Gemini returned an unreadable interaction response.".to_string())?;
-    let mut recommendations = parse_recommendations(interaction)?;
-
-    let mut seen_titles: HashSet<String> = exclusion_list
-        .into_iter()
-        .map(|t| t.trim().to_lowercase())
-        .collect();
-    recommendations.retain(|rec| {
-        let title_lower = rec.title.trim().to_lowercase();
-        !title_lower.is_empty() && seen_titles.insert(title_lower)
-    });
-
-    recommendations.truncate(5);
-    if recommendations.is_empty() {
-        return Err(
-            "Gemini returned no new film titles. Try refreshing recommendations.".to_string(),
-        );
-    }
-
-    let mut enriched = Vec::new();
-    for rec in recommendations {
-        let movie = tmdb_client.and_then(|client| {
-            client
-                .best_match(&rec.title, Some(rec.year as i32))
-                .ok()
-                .flatten()
-        });
-        enriched.push(EnrichedRecommendation {
-            poster_url: movie.as_ref().and_then(|m| m.poster_url("w342")),
-            tmdb_url: movie.map(|m| m.tmdb_url()),
-            rec,
-        });
-    }
-
-    Ok(enriched)
+    parse_recommendations(interaction)
 }
 
 fn parse_recommendations(

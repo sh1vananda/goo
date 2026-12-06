@@ -103,7 +103,7 @@ impl MovieCache {
     pub(crate) fn missing_titles<'a>(
         &self,
         entries: &'a [WatchEntry],
-    ) -> Vec<(String, &'a WatchEntry)> {
+    ) -> Vec<MovieLookup<'a, String>> {
         let now = epoch_seconds();
         let mut seen = HashSet::new();
         entries
@@ -115,7 +115,11 @@ impl MovieCache {
                 if self.entries.contains_key(&key) || self.recent_miss(&key, now) {
                     return None;
                 }
-                seen.insert(key.clone()).then_some((key, entry))
+                seen.insert(key.clone()).then_some(MovieLookup {
+                    key,
+                    title: &entry.cleaned_title,
+                    year: entry.release_year,
+                })
             })
             .collect()
     }
@@ -126,7 +130,7 @@ impl MovieCache {
             .is_some_and(|&checked_at| now >= checked_at && now - checked_at < MISS_TTL.as_secs())
     }
 
-    pub(crate) fn apply_lookups(&mut self, lookups: &MovieLookups) -> bool {
+    pub(crate) fn apply_lookups(&mut self, lookups: &MovieLookups<String>) -> bool {
         let now = epoch_seconds();
         let previous_misses = self.misses.len();
         self.misses.retain(|_, &mut checked_at| {
@@ -159,15 +163,21 @@ fn epoch_seconds() -> u64 {
         .as_secs()
 }
 
-pub(crate) struct MovieLookups {
-    pub(crate) matches: Vec<(String, Option<TmdbMovie>)>,
+pub(crate) struct MovieLookup<'a, K> {
+    pub(crate) key: K,
+    pub(crate) title: &'a str,
+    pub(crate) year: Option<i32>,
+}
+
+pub(crate) struct MovieLookups<K> {
+    pub(crate) matches: Vec<(K, Option<TmdbMovie>)>,
     pub(crate) interrupted: bool,
 }
 
-pub(crate) fn lookup_movies(
-    jobs: Vec<(String, &WatchEntry)>,
-    lookup: impl Fn(&WatchEntry) -> Result<Option<TmdbMovie>, TmdbError> + Sync,
-) -> MovieLookups {
+pub(crate) fn lookup_movies<K: Clone + Send + Sync>(
+    jobs: &[MovieLookup<'_, K>],
+    lookup: impl Fn(&str, Option<i32>) -> Result<Option<TmdbMovie>, TmdbError> + Sync,
+) -> MovieLookups<K> {
     let next_job = AtomicUsize::new(0);
     let interrupted = AtomicBool::new(false);
     let matches = std::thread::scope(|scope| {
@@ -177,11 +187,11 @@ pub(crate) fn lookup_movies(
                     let mut found = Vec::new();
                     while !interrupted.load(Ordering::Relaxed) {
                         let index = next_job.fetch_add(1, Ordering::Relaxed);
-                        let Some((key, entry)) = jobs.get(index) else {
+                        let Some(job) = jobs.get(index) else {
                             break;
                         };
-                        match lookup(entry) {
-                            Ok(movie) => found.push((key.clone(), movie)),
+                        match lookup(job.title, job.year) {
+                            Ok(movie) => found.push((job.key.clone(), movie)),
                             Err(_) => {
                                 interrupted.store(true, Ordering::Relaxed);
                                 break;
@@ -209,8 +219,8 @@ pub fn enrich_entries(
     cache: &mut MovieCache,
 ) -> Result<Vec<EnrichedEntry>, TmdbError> {
     if let Some(client) = client {
-        let lookups = lookup_movies(cache.missing_titles(&entries), |entry| {
-            client.best_match(&entry.cleaned_title, entry.release_year)
+        let lookups = lookup_movies(&cache.missing_titles(&entries), |title, year| {
+            client.best_match(title, year)
         });
         cache.apply_lookups(&lookups);
     }
@@ -276,9 +286,9 @@ mod tests {
         let cache = MovieCache::default();
         let jobs = cache.missing_titles(&entries);
         assert_eq!(jobs.len(), 2);
-        assert_eq!(jobs[0].0, "cure|1997");
-        assert_eq!(jobs[0].1.watched_at, entries[2].watched_at);
-        assert_eq!(jobs[1].0, "cure|2024");
+        assert_eq!(jobs[0].key, "cure|1997");
+        assert_eq!(jobs[0].title, entries[2].cleaned_title);
+        assert_eq!(jobs[1].key, "cure|2024");
     }
 
     #[test]
@@ -325,7 +335,7 @@ mod tests {
             .insert("unknown".into(), epoch_seconds() - MISS_TTL.as_secs());
         let jobs = cache.missing_titles(&entries);
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].0, "unknown");
+        assert_eq!(jobs[0].key, "unknown");
         fs::remove_file(cache_path.with_added_extension("lock"))?;
         fs::remove_file(&cache_path)?;
         fs::remove_dir(test_dir)
@@ -343,7 +353,7 @@ mod tests {
             .collect();
         let cache = MovieCache::default();
         let attempts = AtomicUsize::new(0);
-        let results = lookup_movies(cache.missing_titles(&entries), |_| {
+        let results = lookup_movies(&cache.missing_titles(&entries), |_, _| {
             attempts.fetch_add(1, Ordering::Relaxed);
             Err(TmdbError::MissingApiKey)
         });

@@ -53,9 +53,7 @@ pub fn load_history_with_preview(
             if let Some(preview) = preview {
                 preview(cache.hydrate(entries.clone()));
             }
-            let lookups = lookup_movies(jobs, |entry| {
-                client.best_match(&entry.cleaned_title, entry.release_year)
-            });
+            let lookups = lookup_movies(&jobs, |title, year| client.best_match(title, year));
             metadata_interrupted = lookups.interrupted;
             if !lookups.matches.is_empty() {
                 match MovieCache::update(&cache_path, |latest| latest.apply_lookups(&lookups)) {

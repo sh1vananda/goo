@@ -1,24 +1,10 @@
+use crate::recommendations::{enrich_recommendations, filter_recommendations};
+pub use crate::recommendations::{EnrichedRecommendation, Recommendation};
 use crate::tmdb::TmdbClient;
 use serde::{Deserialize, Serialize};
 
 const NIM_API_BASE: &str = "https://integrate.api.nvidia.com/v1";
 const NIM_MODEL: &str = "google/diffusiongemma-26b-a4b-it";
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Recommendation {
-    pub title: String,
-    pub year: u32,
-    pub director: String,
-    pub genres: Vec<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct EnrichedRecommendation {
-    #[serde(flatten)]
-    pub rec: Recommendation,
-    pub poster_url: Option<String>,
-    pub tmdb_url: Option<String>,
-}
 
 #[derive(Debug, Serialize)]
 struct ChatTemplateKwargs {
@@ -71,6 +57,15 @@ pub fn get_recommendations(
     exclusion_list: Vec<String>,
     tmdb_client: Option<&TmdbClient>,
 ) -> Result<Vec<EnrichedRecommendation>, String> {
+    let recommendations = generate_recommendations(api_key, model, exclusion_list)?;
+    Ok(enrich_recommendations(recommendations, tmdb_client))
+}
+
+pub fn generate_recommendations(
+    api_key: &str,
+    model: Option<&str>,
+    exclusion_list: Vec<String>,
+) -> Result<Vec<Recommendation>, String> {
     let selected_model = model
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -226,36 +221,11 @@ Study the titles above with care. Identify recurring patterns in directors, them
             })?
         };
 
-    // Hard filter: remove any recommendation that matches the exclusion list
-    let excluded_lower: Vec<String> = exclusion_list
-        .iter()
-        .map(|t| t.trim().to_lowercase())
-        .collect();
-    recommendations.retain(|rec| {
-        let title_lower = rec.title.trim().to_lowercase();
-        !excluded_lower.iter().any(|ex| title_lower == *ex)
-    });
-
-    // Cap at 5
-    recommendations.truncate(5);
-
-    let mut enriched = Vec::new();
-    for rec in recommendations {
-        // Graceful TMDB: don't fail the batch if TMDB is omitted or one lookup errors
-        let movie = tmdb_client.and_then(|client| {
-            client
-                .best_match(&rec.title, Some(rec.year as i32))
-                .ok()
-                .flatten()
-        });
-        enriched.push(EnrichedRecommendation {
-            poster_url: movie.as_ref().and_then(|m| m.poster_url("w342")),
-            tmdb_url: movie.map(|m| m.tmdb_url()),
-            rec,
-        });
+    filter_recommendations(&mut recommendations, exclusion_list);
+    if recommendations.is_empty() {
+        return Err("NVIDIA NIM returned no new film titles. Try refreshing recommendations.".into());
     }
-
-    Ok(enriched)
+    Ok(recommendations)
 }
 
 /// Extracts the outermost JSON structure (either an array `[...]` or an object `{...}`)

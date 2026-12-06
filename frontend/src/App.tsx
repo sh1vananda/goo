@@ -1,20 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-shell";
 import { groupHistory, releaseYear, type EnrichedEntry } from "./history";
 import { useHistory } from "./useHistory";
-
-type Recommendation = {
-  title: string;
-  year: number;
-  director: string;
-  genres: string[];
-};
-
-type EnrichedRecommendation = Recommendation & {
-  poster_url?: string | null;
-  tmdb_url?: string | null;
-};
+import { recommendationKey, useRecommendations } from "./useRecommendations";
 
 type AppSettings = {
   log_path?: string | null;
@@ -63,6 +51,15 @@ function normalizeSetting(value: string | null | undefined) {
   return trimmed ? trimmed : null;
 }
 
+function loadManualExclusions(): string[] {
+  try {
+    const saved = JSON.parse(localStorage.getItem("goo_manual_exclusions") ?? "[]");
+    return Array.isArray(saved) ? saved.filter((value) => typeof value === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 function resolveSetting(
   override: Partial<AppSettings> | undefined,
   key: keyof AppSettings,
@@ -73,10 +70,6 @@ function resolveSetting(
     return typeof value === "string" ? value : "";
   }
   return fallback;
-}
-
-function isTauriRuntime() {
-  return typeof window !== "undefined" && Boolean((window as any).__TAURI__);
 }
 
 async function openExternalLink(url: string) {
@@ -103,10 +96,12 @@ export default function App() {
   const [nimModel, setNimModel] = useState("google/diffusiongemma-26b-a4b-it");
   const [testingModel, setTestingModel] = useState(false);
   const [modelTestStatus, setModelTestStatus] = useState<{ success: boolean; message: string } | null>(null);
+  const modelTestRequest = useRef(0);
   const [showSettings, setShowSettings] = useState(false);
   const [showRecsModal, setShowRecsModal] = useState(false);
-  const [busyAction, setBusyAction] = useState<"delete-log" | "delete-entry" | "get-recs" | null>(null);
-  const [recommendationsError, setRecommendationsError] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<"delete-log" | "delete-entry" | null>(null);
+  const { recommendations, stage: recommendationStage, error: recommendationsError,
+    refresh: refreshRecommendations, dismiss: dismissRecommendation } = useRecommendations();
   const [activeMenuKey, setActiveMenuKey] = useState<string | null>(null);
 
   useEffect(() => {
@@ -115,20 +110,7 @@ export default function App() {
     window.addEventListener("click", handleClickOutside);
     return () => window.removeEventListener("click", handleClickOutside);
   }, [activeMenuKey]);
-  const [recommendations, setRecommendations] = useState<EnrichedRecommendation[]>(() => {
-    const saved = localStorage.getItem("goo_recommendations");
-    try {
-      const parsed = saved ? JSON.parse(saved) : [];
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
-  const [manualExclusions, setManualExclusions] = useState<string[]>(() => {
-    const saved = localStorage.getItem("goo_manual_exclusions");
-    const parsed = saved ? JSON.parse(saved) : [];
-    return Array.isArray(parsed) ? parsed : [];
-  });
+  const [manualExclusions, setManualExclusions] = useState(loadManualExclusions);
   const [rawExclusionText, setRawExclusionText] = useState(manualExclusions.join(", "));
 
   // Sync raw text when manual exclusions change from external actions (like marking as watched)
@@ -181,30 +163,44 @@ export default function App() {
     });
   };
 
-  const getRecommendations = async () => {
-    setBusyAction("get-recs");
-    setRecommendationsError(null);
+  const getRecommendations = () => {
+    const exclusionList = Array.from(new Set([...entries.map(e => e.cleaned_title), ...manualExclusions]));
+    const tmdbKey = normalizeSetting(tmdbApiKey);
+    return refreshRecommendations({
+      exclusionList,
+      aiProvider,
+      geminiApiKey: normalizeSetting(geminiApiKey),
+      nimApiKey: normalizeSetting(nimApiKey),
+      nimModel: normalizeSetting(nimModel),
+      tmdbApiKey: tmdbKey,
+      fetchMetadata: Boolean(tmdbKey || tmdbKeyPresent),
+    });
+  };
+
+  const clearModelTest = () => {
+    modelTestRequest.current += 1;
+    setTestingModel(false);
+    setModelTestStatus(null);
+  };
+
+  const testModel = async () => {
+    const request = ++modelTestRequest.current;
+    setTestingModel(true);
+    setModelTestStatus(null);
     try {
-      // Merge log titles and manual exclusions for AI
-      const logTitles = Array.from(new Set(entries.map(e => e.cleaned_title)));
-      const exclusionList = Array.from(new Set([...logTitles, ...manualExclusions]));
-
-      const recs = await invoke<EnrichedRecommendation[]>("get_recommendations", {
-        exclusionList,
-        aiProvider,
-        geminiApiKey: normalizeSetting(geminiApiKey) || null,
-        nimApiKey: normalizeSetting(nimApiKey) || null,
-        nimModel: normalizeSetting(nimModel) || null,
-        tmdbApiKey: normalizeSetting(tmdbApiKey) || null,
-      });
-
-      setRecommendations(recs);
-      localStorage.setItem("goo_recommendations", JSON.stringify(recs));
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setRecommendationsError(message);
+      const message = aiProvider === "gemini"
+        ? await invoke<string>("test_gemini_model", { apiKey: normalizeSetting(geminiApiKey) })
+        : await invoke<string>("test_nim_model", {
+          apiKey: normalizeSetting(nimApiKey),
+          model: nimModel.trim(),
+        });
+      if (request === modelTestRequest.current) setModelTestStatus({ success: true, message });
+    } catch (error) {
+      if (request === modelTestRequest.current) {
+        setModelTestStatus({ success: false, message: error instanceof Error ? error.message : String(error) });
+      }
     } finally {
-      setBusyAction(null);
+      if (request === modelTestRequest.current) setTestingModel(false);
     }
   };
 
@@ -267,15 +263,7 @@ export default function App() {
         setGeminiApiKey("");
 
         const backendExclusions = Array.isArray(settings.manual_exclusions) ? settings.manual_exclusions : [];
-        const localExclusions = (() => {
-          try {
-            const saved = localStorage.getItem("goo_manual_exclusions");
-            const parsed = saved ? JSON.parse(saved) : [];
-            return Array.isArray(parsed) ? parsed : [];
-          } catch {
-            return [];
-          }
-        })();
+        const localExclusions = loadManualExclusions();
         const merged = Array.from(new Set([...backendExclusions, ...localExclusions]));
         if (merged.length > 0) {
           setManualExclusions(merged);
@@ -391,7 +379,7 @@ export default function App() {
                     className={`provider-option ${aiProvider === "gemini" ? "active" : ""}`}
                     onClick={() => {
                       setAiProvider("gemini");
-                      setModelTestStatus(null);
+                      clearModelTest();
                     }}
                   >
                     Google Gemini
@@ -401,7 +389,7 @@ export default function App() {
                     className={`provider-option ${aiProvider === "nim" ? "active" : ""}`}
                     onClick={() => {
                       setAiProvider("nim");
-                      setModelTestStatus(null);
+                      clearModelTest();
                     }}
                   >
                     NVIDIA NIM
@@ -410,15 +398,24 @@ export default function App() {
               </div>
 
               {aiProvider === "gemini" ? (
-                <label className="field">
+                <div className="field">
                   <span>Gemini API Key</span>
-                  <input
-                    type="password"
-                    value={geminiApiKey}
-                    onChange={(event) => setGeminiApiKey(event.target.value)}
-                    placeholder={geminiKeyPresent ? "Saved in Windows Credential Manager" : "Required for recommendations (or set GEMINI_API_KEY)"}
-                  />
-                </label>
+                  <div className="model-input-row">
+                    <input
+                      aria-label="Gemini API key"
+                      type="password"
+                      value={geminiApiKey}
+                      onChange={(event) => {
+                        setGeminiApiKey(event.target.value);
+                        clearModelTest();
+                      }}
+                      placeholder={geminiKeyPresent ? "Configured" : "Enter a key or set GEMINI_API_KEY"}
+                    />
+                    <button type="button" className="test-model-btn" disabled={testingModel} onClick={testModel}>
+                      {testingModel ? "Testing..." : "Test Gemini"}
+                    </button>
+                  </div>
+                </div>
               ) : (
                 <>
                   <label className="field">
@@ -426,7 +423,10 @@ export default function App() {
                     <input
                       type="password"
                       value={nimApiKey}
-                      onChange={(event) => setNimApiKey(event.target.value)}
+                      onChange={(event) => {
+                        setNimApiKey(event.target.value);
+                        clearModelTest();
+                      }}
                       placeholder={nimKeyPresent ? "Saved in Windows Credential Manager" : "Required for recommendations (or set NVIDIA_API_KEY)"}
                     />
                   </label>
@@ -438,7 +438,7 @@ export default function App() {
                         value={nimModel}
                         onChange={(event) => {
                           setNimModel(event.target.value);
-                          setModelTestStatus(null);
+                          clearModelTest();
                         }}
                         placeholder="Enter model name (e.g. google/diffusiongemma-26b-a4b-it)"
                       />
@@ -446,34 +446,19 @@ export default function App() {
                         type="button"
                         className="test-model-btn"
                         disabled={testingModel || !nimModel.trim()}
-                        onClick={async () => {
-                          setTestingModel(true);
-                          setModelTestStatus(null);
-                          try {
-                            const res = await invoke<string>("test_nim_model", {
-                              apiKey: normalizeSetting(nimApiKey) || null,
-                              model: nimModel.trim(),
-                            });
-                            setModelTestStatus({ success: true, message: res });
-                          } catch (err) {
-                            const msg = err instanceof Error ? err.message : String(err);
-                            setModelTestStatus({ success: false, message: msg });
-                          } finally {
-                            setTestingModel(false);
-                          }
-                        }}
+                        onClick={testModel}
                         title="Ping NVIDIA NIM with this model to verify it is active"
                       >
                         {testingModel ? "Testing..." : "Test Model"}
                       </button>
                     </div>
-                    {modelTestStatus && (
-                      <div className={`model-test-result ${modelTestStatus.success ? "success" : "error"}`}>
-                        {modelTestStatus.message}
-                      </div>
-                    )}
                   </div>
                 </>
+              )}
+              {modelTestStatus && (
+                <div className={`model-test-result ${modelTestStatus.success ? "success" : "error"}`} role="status">
+                  {modelTestStatus.message}
+                </div>
               )}
             </div>
             <div className="modal-footer">
@@ -489,6 +474,7 @@ export default function App() {
                         setTmdbApiKey("");
                         setNimApiKey("");
                         setGeminiApiKey("");
+                        clearModelTest();
                       })
                       .catch(err => {
                         const message = err instanceof Error ? err.message : String(err);
@@ -590,12 +576,12 @@ export default function App() {
               <div className="modal-title-block">
                 <h2>Recommendations</h2>
                 <div className="reco-status">
-                  {busyAction === "get-recs" ? (
+                  {recommendationStage === "generating" ? (
                     <span className="curating">
                       Curating insights via {aiProvider === "nim" ? "NVIDIA NIM" : "Google Gemini"}...
                     </span>
-                  ) : recommendations.length === 0 && !recommendationsError ? (
-                    <span>Add to your history for new insights.</span>
+                  ) : recommendationStage === "metadata" ? (
+                    <span role="status">Fetching posters and links…</span>
                   ) : null}
                 </div>
               </div>
@@ -603,7 +589,7 @@ export default function App() {
                 <button
                   className="icon-button"
                   onClick={getRecommendations}
-                  disabled={busyAction === "get-recs"}
+                  disabled={recommendationStage !== "idle"}
                   title="Refresh Recommendations"
                 >
                   <svg
@@ -613,7 +599,7 @@ export default function App() {
                     fill="none"
                     stroke="currentColor"
                     strokeWidth="2"
-                    className={busyAction === "get-recs" ? "spin" : ""}
+                    className={recommendationStage !== "idle" ? "spin" : ""}
                   >
                     <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2" />
                   </svg>
@@ -653,24 +639,20 @@ export default function App() {
               <div className="recs-body">
                 {recommendations.length > 0 ? (
                   <div className="recs-grid">
-                    {recommendations.map((rec, index) => {
+                    {recommendations.map((rec) => {
                       const title = rec.title;
                       const tmdbLink = rec.tmdb_url || `https://www.themoviedb.org/search?query=${encodeURIComponent(title)}`;
                       return (
-                        <article className="card reco-card" key={`${title}-${index}`}>
+                        <article className="card reco-card" key={recommendationKey(rec)}>
                           <div
                             className="poster"
                             onClick={(event) => {
                               event.preventDefault();
-                              if (isTauriRuntime()) {
-                                openExternalLink(tmdbLink).catch(() => { });
-                              } else {
-                                window.open(tmdbLink, "_blank", "noopener,noreferrer");
-                              }
+                              void openExternalLink(tmdbLink);
                             }}
                           >
                             {rec.poster_url ? (
-                              <img src={rec.poster_url} alt={`${title} poster`} />
+                              <img src={rec.poster_url} alt={`${title} poster`} decoding="async" />
                             ) : (
                               <div className="poster-fallback">
                                 <span>{title}</span>
@@ -682,8 +664,8 @@ export default function App() {
                                 title="Mark as watched and remove"
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  dismissRecommendation(title);
                                   addExclusion(title);
-                                  setRecommendations(prev => prev.filter((_, i) => i !== index));
                                 }}
                               >
                                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
@@ -708,11 +690,9 @@ export default function App() {
                       );
                     })}
                   </div>
-                ) : (
-                  <div className="status empty">
-                    {busyAction === "get-recs" ? "Selecting titles..." : "Consult the curator for elite suggestions."}
-                  </div>
-                )}
+                ) : recommendationStage === "idle" && !recommendationsError ? (
+                  <div className="status empty">Refresh for film recommendations.</div>
+                ) : null}
               </div>
             </div>
           </div>

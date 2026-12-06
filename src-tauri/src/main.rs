@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
+use goo::recommendations::{EnrichedRecommendation, Recommendation};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -58,10 +59,7 @@ async fn load_history(
         let settings = read_settings();
         let log_path = resolve_log_path(log_path.or(settings.log_path))?;
         let cache_path = cache_path.or(settings.cache_path);
-        let api_key = tmdb_api_key
-            .and_then(normalize_key)
-            .or_else(read_tmdb_key)
-            .or_else(|| std::env::var("TMDB_API_KEY").ok().and_then(normalize_key));
+        let api_key = resolve_tmdb_key(tmdb_api_key);
 
         let cache_path = cache_path.as_deref().map(Path::new);
         let api_key = api_key.as_deref();
@@ -88,15 +86,11 @@ async fn load_history(
 #[tauri::command]
 fn load_settings() -> Result<SettingsPayload, String> {
     let settings = read_settings();
-    let tmdb_key_present = read_tmdb_key().is_some()
-        || std::env::var("TMDB_API_KEY").ok().and_then(normalize_key).is_some();
+    let tmdb_key_present = resolve_tmdb_key(None).is_some();
     let nim_key_present = read_nim_key().is_some()
         || std::env::var("NVIDIA_API_KEY").ok().and_then(normalize_key).is_some()
         || std::env::var("NIM_API_KEY").ok().and_then(normalize_key).is_some();
-    let gemini_key_present = read_gemini_key().is_some()
-        || std::env::var("GEMINI_API_KEY").ok().and_then(normalize_key).is_some()
-        || std::env::var("GOOGLE_API_KEY").ok().and_then(normalize_key).is_some()
-        || std::env::var("GOOGLE_GENAI_API_KEY").ok().and_then(normalize_key).is_some();
+    let gemini_key_present = resolve_gemini_key(None).is_some();
     let ai_provider = settings.ai_provider.unwrap_or_else(|| "gemini".to_string());
     let nim_model = settings
         .nim_model
@@ -173,25 +167,28 @@ async fn test_nim_model(api_key: Option<String>, model: String) -> Result<String
 }
 
 #[tauri::command]
+async fn test_gemini_model(api_key: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = resolve_gemini_key(api_key).ok_or_else(|| GEMINI_KEY_MISSING.to_string())?;
+        goo::gemini::test_model(&key)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
 async fn get_recommendations(
     exclusion_list: Vec<String>,
     ai_provider: Option<String>,
     gemini_api_key: Option<String>,
     nim_api_key: Option<String>,
     nim_model: Option<String>,
-    tmdb_api_key: Option<String>,
-) -> Result<Vec<goo::nim::EnrichedRecommendation>, String> {
+) -> Result<Vec<Recommendation>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let settings = read_settings();
         let provider = ai_provider
             .or(settings.ai_provider)
             .unwrap_or_else(|| "gemini".to_string());
-
-        let tmdb_key = tmdb_api_key
-            .and_then(normalize_key)
-            .or_else(read_tmdb_key)
-            .or_else(|| std::env::var("TMDB_API_KEY").ok().and_then(normalize_key));
-        let tmdb_client = tmdb_key.map(goo::tmdb::TmdbClient::new);
 
         if provider.eq_ignore_ascii_case("nim") {
             let api_key = nim_api_key
@@ -202,21 +199,27 @@ async fn get_recommendations(
                 .ok_or_else(|| "NIM API key not found. Set it in Settings or via NVIDIA_API_KEY.".to_string())?;
 
             let model = nim_model.as_deref().or(settings.nim_model.as_deref());
-            goo::nim::get_recommendations(&api_key, model, exclusion_list, tmdb_client.as_ref())
+            goo::nim::generate_recommendations(&api_key, model, exclusion_list)
         } else {
-            let api_key = gemini_api_key
-                .and_then(normalize_key)
-                .or_else(read_gemini_key)
-                .or_else(|| std::env::var("GEMINI_API_KEY").ok().and_then(normalize_key))
-                .or_else(|| std::env::var("GOOGLE_API_KEY").ok().and_then(normalize_key))
-                .or_else(|| std::env::var("GOOGLE_GENAI_API_KEY").ok().and_then(normalize_key))
-                .ok_or_else(|| "Gemini API key not found. Set it in Settings or via GEMINI_API_KEY.".to_string())?;
-
-            goo::gemini::get_recommendations(&api_key, exclusion_list, tmdb_client.as_ref())
+            let api_key = resolve_gemini_key(gemini_api_key).ok_or_else(|| GEMINI_KEY_MISSING.to_string())?;
+            goo::gemini::generate_recommendations(&api_key, exclusion_list)
         }
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn enrich_recommendations(
+    recommendations: Vec<Recommendation>,
+    tmdb_api_key: Option<String>,
+) -> Result<Vec<EnrichedRecommendation>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = resolve_tmdb_key(tmdb_api_key).map(goo::tmdb::TmdbClient::new);
+        goo::recommendations::enrich_recommendations(recommendations, client.as_ref())
+    })
+    .await
+    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -286,10 +289,7 @@ async fn set_manual_tmdb_id(
             .map(PathBuf::from)
             .unwrap_or_else(|| goo::app::default_cache_path(&log_path));
 
-        let api_key = tmdb_api_key
-            .and_then(normalize_key)
-            .or_else(read_tmdb_key)
-            .or_else(|| std::env::var("TMDB_API_KEY").ok().and_then(normalize_key))
+        let api_key = resolve_tmdb_key(tmdb_api_key)
             .ok_or_else(|| "TMDB API key required to link movie ID. Set it in Settings.".to_string())?;
 
         let client = goo::tmdb::TmdbClient::new(api_key);
@@ -381,6 +381,23 @@ fn normalize_key(value: String) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+const GEMINI_KEY_MISSING: &str = "Gemini API key not found. Set it in Settings or via GEMINI_API_KEY.";
+
+fn resolve_gemini_key(input: Option<String>) -> Option<String> {
+    input.and_then(normalize_key).or_else(read_gemini_key).or_else(|| {
+        ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok().and_then(normalize_key))
+    })
+}
+
+fn resolve_tmdb_key(input: Option<String>) -> Option<String> {
+    input
+        .and_then(normalize_key)
+        .or_else(read_tmdb_key)
+        .or_else(|| std::env::var("TMDB_API_KEY").ok().and_then(normalize_key))
 }
 
 #[cfg(target_os = "windows")]
@@ -614,9 +631,11 @@ fn main() {
             delete_log,
             delete_entry,
             get_recommendations,
+            enrich_recommendations,
             set_manual_tmdb_id,
             open_url,
-            test_nim_model
+            test_nim_model,
+            test_gemini_model
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

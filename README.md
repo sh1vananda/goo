@@ -112,7 +112,8 @@ cargo tauri build
 **Settings**:
 - **Log Path**: Auto-detected from `%APPDATA%\vlc\.goo_watch_log.txt`
 - **Cache Path**: Auto-detected (stores TMDB results)
-- **TMDB API Key**: Persisted in browser localStorage
+- **API Keys**: Saved in Windows Credential Manager or supplied through environment variables
+- **Recommendations**: Choose Gemini or NVIDIA NIM. **Test Gemini** checks the configured key and model using a sample film request. TMDB posters and links are optional.
 
 ### CLI Tool
 
