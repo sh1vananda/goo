@@ -347,7 +347,7 @@ fn settings_path() -> Option<PathBuf> {
 fn config_base_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("goo"))
+        goo::app::windows_appdata_dir().map(|base| base.join("goo"))
     }
     #[cfg(target_os = "macos")]
     {
@@ -495,10 +495,10 @@ fn delete_gemini_key() -> Result<(), String> {
 fn install_vlc_logger() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let Some(appdata) = std::env::var_os("APPDATA") else {
+        let Some(appdata) = goo::app::windows_appdata_dir() else {
             return Ok(());
         };
-        let vlc_dir = PathBuf::from(appdata).join("vlc");
+        let vlc_dir = appdata.join("vlc");
         let intf_dir = vlc_dir.join("lua").join("intf");
         fs::create_dir_all(&intf_dir).map_err(|err| err.to_string())?;
 
@@ -524,10 +524,40 @@ fn install_vlc_logger() -> Result<(), String> {
 #[cfg(target_os = "windows")]
 fn ensure_vlcrc(vlc_dir: &Path) -> Result<(), String> {
     let vlcrc_path = vlc_dir.join("vlcrc");
-    let content = fs::read_to_string(&vlcrc_path).unwrap_or_default();
-    let content = upsert_setting(&content, "lua-intf", "goo_logger_intf");
-    let content = upsert_extraintf(&content, "luaintf");
-    fs::write(&vlcrc_path, content).map_err(|err| err.to_string())
+    let content = match fs::read_to_string(&vlcrc_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.to_string()),
+    };
+    let updated = configure_vlc_logger(&content);
+    if updated == content {
+        return Ok(());
+    }
+    fs::write(&vlcrc_path, updated).map_err(|err| err.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn configure_vlc_logger(content: &str) -> String {
+    let uses_crlf = content.contains("\r\n");
+    let content = upsert_setting(content, "lua-intf", "goo_logger_intf");
+    let mut updated = upsert_extraintf(&content, "luaintf");
+    // VLC 3 strips the last byte of each line, including the final line.
+    updated.push('\n');
+    if uses_crlf {
+        updated.replace('\n', "\r\n")
+    } else {
+        updated
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn vlc_logger_config_terminates_the_last_option_and_preserves_interfaces() {
+    assert!(configure_vlc_logger("").ends_with("extraintf=luaintf\n"));
+    let existing = "volume=188\r\nextraintf=rc\r\nlua-intf=old_logger";
+    let updated = configure_vlc_logger(existing);
+    assert_eq!(updated, "volume=188\r\nextraintf=rc:luaintf\r\nlua-intf=goo_logger_intf\r\n");
+    assert_eq!(configure_vlc_logger(&updated), updated);
 }
 
 #[cfg(target_os = "windows")]

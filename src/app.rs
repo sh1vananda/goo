@@ -119,8 +119,7 @@ pub fn default_log_path() -> Option<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            let base = PathBuf::from(appdata);
+        if let Some(base) = windows_appdata_dir() {
             let vlc = base.join("vlc");
             if vlc.exists() {
                 return Some(vlc.join(".goo_watch_log.txt"));
@@ -148,6 +147,14 @@ pub fn default_log_path() -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(target_os = "windows")]
+pub fn windows_appdata_dir() -> Option<PathBuf> {
+    std::env::var_os("GOO_APPDATA_DIR")
+        .filter(|path| !path.is_empty())
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
 }
 
 pub fn default_cache_path(log_path: &Path) -> PathBuf {

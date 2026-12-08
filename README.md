@@ -38,6 +38,7 @@ A minimal VLC watch history tracker that automatically logs your viewing activit
 
 - **VLC Media Player**: For automatic logging
 - **Rust**: Rust 1.89 or newer with Cargo
+- **Tauri CLI**: Version 2, available as `cargo tauri`
 - **Node.js**: For the Tauri frontend
 - **TMDB API Key**: [Get one here](https://www.themoviedb.org/settings/api) (free)
 
@@ -45,29 +46,9 @@ A minimal VLC watch history tracker that automatically logs your viewing activit
 
 ### 1. VLC Lua Script Setup
 
-Copy the logger script to VLC's Lua interface directory:
+On Windows, GOO copies the Lua logger and configures VLC on first launch. Restart VLC if it is already open. See the [VLC setup guide](vlc/README.md) for manual setup on macOS and Linux.
 
-```bash
-# Windows
-copy vlc\goo_logger_intf.lua %APPDATA%\vlc\lua\intf\
-
-# macOS/Linux
-cp vlc/goo_logger_intf.lua ~/.local/share/vlc/lua/intf/
-```
-
-Configure VLC:
-1. Open VLC preferences (`Tools → Preferences → All`)
-2. Navigate to `Interface → Main interfaces`
-3. Check "Lua interpreter"
-4. Set `Lua Interface` to: `goo_logger_intf`
-
-Or manually edit `vlcrc`:
-```ini
-lua-intf=goo_logger_intf
-extraintf=luaintf
-```
-
-**Important**: Ensure `lua=0` is NOT in your vlcrc (it disables Lua).
+VLC must have Lua enabled.
 
 ### 2. Set TMDB API Key
 
@@ -81,24 +62,28 @@ export TMDB_API_KEY="your_api_key_here"
 
 Or enter it directly in the app's settings panel.
 
-### 3. Build the Application
+### 3. Run or Build the Desktop App
 
-```bash
-# Install frontend dependencies
-cd frontend
-npm install
-cd ..
+From the repository root, install the tools once.
 
-# Build and run Tauri app
-cd src-tauri
+```sh
+cargo install tauri-cli --version "^2" --locked
+npm ci --prefix frontend
+```
+
+Start development with one command. Tauri starts Vite on port `1420` and launches GOO.
+
+```sh
 cargo tauri dev
 ```
 
-For production build:
-```bash
+Build the production frontend and installers with one command.
+
+```sh
 cargo tauri build
 ```
 
+Windows installers are written under `src-tauri/target/release/bundle`.
 ## Usage
 
 ### Desktop App
@@ -243,9 +228,13 @@ cargo clippy
 # Frontend dev server
 cd frontend && npm run dev
 
-# Tauri dev with hot reload
-cd src-tauri && cargo tauri dev
+# Tauri dev with hot reload, from the repository root
+cargo tauri dev
 ```
+
+### Windows smoke tests
+
+For Windows smoke tests, set the process environment variable `GOO_APPDATA_DIR` to a dedicated directory. GOO will use it for its settings, the default watch log and cache, and Lua logger setup. Use a separate `WEBVIEW2_USER_DATA_FOLDER` to isolate browser storage.
 
 ### Windows performance baseline
 

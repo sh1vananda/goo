@@ -35,8 +35,6 @@ function prepare() {
   writeFileSync(manifest, readFileSync(manifest, "utf8") + '\n[[bin]]\nname = "goo-perf"\npath = "src/main.rs"\n');
 
   // The staged binary uses loopback providers and its own config/WebView profiles.
-  edit("src-tauri/src/main.rs", 'var_os("APPDATA").map(|base| PathBuf::from(base).join("goo"))',
-    'var_os("GOO_PERF_PROFILE").map(PathBuf::from)');
   edit("src-tauri/src/main.rs", /if let Err\(err\) = install_vlc_logger\(\) \{[\s\S]*?\n            \}/,
     'if std::env::var_os("GOO_PERF_PROFILE").is_none() { return Err("Missing benchmark profile".into()); }');
   edit("src-tauri/src/main.rs", ".or_else(read_tmdb_key)", "");
@@ -303,7 +301,8 @@ async function trial(provider, directory, { scenario, titles, plays, seeded, che
     const timestamp = new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString();
     return `${timestamp}|C:/Fixture/${titleAt(index % titles).replaceAll(" ", ".")}.2000.mkv`;
   }).join("\n"));
-  writeFileSync(join(directory, "settings.json"), JSON.stringify({ log_path: log, cache_path: cache }));
+  mkdirSync(join(directory, "goo"));
+  writeFileSync(join(directory, "goo", "settings.json"), JSON.stringify({ log_path: log, cache_path: cache }));
   if (seeded) {
     const entries = {};
     for (let index = 0; index < titles; index++) {
@@ -325,6 +324,7 @@ async function trial(provider, directory, { scenario, titles, plays, seeded, che
     env: {
       ...process.env,
       GOO_PERF_PROFILE: directory,
+      GOO_APPDATA_DIR: directory,
       GOO_PERF_PROVIDER: provider.origin,
       WEBVIEW2_USER_DATA_FOLDER: join(directory, "webview"),
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --remote-debugging-address=127.0.0.1`,

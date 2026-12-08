@@ -1,9 +1,18 @@
 {
-  "$schema": "../frontend/node_modules/@tauri-apps/cli/schema.json",
+  "$schema": "https://schema.tauri.app/config/2",
   "productName": "Goo",
   "version": "0.1.0",
   "identifier": "com.goo.tracker",
   "build": {
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../frontend",
+      "wait": false
+    },
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../frontend"
+    },
     "devUrl": "http://localhost:1420",
     "frontendDist": "../frontend/dist"
   },
