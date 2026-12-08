@@ -94,10 +94,14 @@ impl MovieCache {
             .into_iter()
             .map(|entry| {
                 let key = cache_key(&entry.cleaned_title, entry.release_year);
-                let movie = self.entries.get(&key).and_then(Clone::clone);
+                let movie = self.movie(&key).cloned();
                 EnrichedEntry::from_watch(entry, movie)
             })
             .collect()
+    }
+
+    pub(crate) fn movie(&self, key: &str) -> Option<&TmdbMovie> {
+        self.entries.get(key).and_then(Option::as_ref)
     }
 
     pub(crate) fn missing_titles<'a>(
@@ -227,7 +231,7 @@ pub fn enrich_entries(
     Ok(cache.hydrate(entries))
 }
 
-fn cache_key(title: &str, year: Option<i32>) -> String {
+pub(crate) fn cache_key(title: &str, year: Option<i32>) -> String {
     let mut key = title.trim().to_lowercase();
     if let Some(year) = year {
         key.push('|');

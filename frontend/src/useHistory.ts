@@ -1,6 +1,17 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
-import { entryKey, type EnrichedEntry } from "./history";
+
+export type HistoryCard = {
+  key: string;
+  cleaned_title: string;
+  release_year: number | null;
+  display_title: string;
+  display_year: number | null;
+  watched_at: string | null;
+  tmdb_id: number | null;
+  tmdb_url: string | null;
+  poster_url: string | null;
+};
 
 type HistorySettings = {
   logPath: string | null;
@@ -9,47 +20,35 @@ type HistorySettings = {
 };
 
 type HistoryPayload = {
-  entries: EnrichedEntry[];
+  entries: HistoryCard[];
   cache_warning?: string | null;
   metadata_interrupted: boolean;
 };
 
-type HistoryRequest = {
-  settings: HistorySettings;
-  manualMatches: Map<string, EnrichedEntry>;
-};
-
-function applyMatch(entry: EnrichedEntry, match: EnrichedEntry): EnrichedEntry {
-  return { ...entry, movie: match.movie, poster_url: match.poster_url, tmdb_url: match.tmdb_url };
-}
-
 export function useHistory() {
-  const [entries, setEntries] = useState<EnrichedEntry[]>([]);
+  const [entries, setEntries] = useState<HistoryCard[]>([]);
   const [status, setStatus] = useState<"loading" | "metadata" | "idle" | "error">("loading");
   const [error, setError] = useState<string | null>(null);
   const [cacheWarning, setCacheWarning] = useState<string | null>(null);
   const [metadataInterrupted, setMetadataInterrupted] = useState(false);
-  const activeRequest = useRef<HistoryRequest | null>(null);
+  const activeRequest = useRef<HistorySettings | null>(null);
   const displayedSettings = useRef<HistorySettings | null>(null);
 
   useEffect(() => () => { activeRequest.current = null; }, []);
 
   async function refresh(settings: HistorySettings) {
-    const request: HistoryRequest = { settings, manualMatches: new Map() };
+    const request = { ...settings };
     activeRequest.current = request;
     setStatus("loading");
     setError(null);
     setCacheWarning(null);
     setMetadataInterrupted(false);
 
-    const showEntries = (incoming: EnrichedEntry[]) => {
+    const showEntries = (incoming: HistoryCard[]) => {
       displayedSettings.current = settings;
-      setEntries(request.manualMatches.size === 0 ? incoming : incoming.map((entry) => {
-        const match = request.manualMatches.get(entryKey(entry));
-        return match ? applyMatch(entry, match) : entry;
-      }));
+      setEntries(incoming);
     };
-    const preview = new Channel<EnrichedEntry[]>();
+    const preview = new Channel<HistoryCard[]>();
     preview.onmessage = (incoming) => {
       if (activeRequest.current !== request) return;
       showEntries(incoming);
@@ -72,18 +71,12 @@ export function useHistory() {
     }
   }
 
-  function updateManualMatch(match: EnrichedEntry, settings: Pick<HistorySettings, "logPath" | "cachePath">) {
-    const isSameHistory = (other: HistorySettings | null) =>
-      other?.logPath === settings.logPath && other?.cachePath === settings.cachePath;
-    const key = entryKey(match);
-    const request = activeRequest.current;
-    if (request && isSameHistory(request.settings)) {
-      request.manualMatches.set(key, match);
-    }
-    if (isSameHistory(displayedSettings.current)) {
-      setEntries((previous) => previous.map((entry) => entryKey(entry) === key ? applyMatch(entry, match) : entry));
+  function refreshAfterManualMatch(settings: HistorySettings) {
+    const current = activeRequest.current ?? displayedSettings.current;
+    if (current?.logPath === settings.logPath && current.cachePath === settings.cachePath) {
+      return refresh(current);
     }
   }
 
-  return { entries, status, error, cacheWarning, metadataInterrupted, refresh, updateManualMatch };
+  return { entries, status, error, cacheWarning, metadataInterrupted, refresh, refreshAfterManualMatch };
 }

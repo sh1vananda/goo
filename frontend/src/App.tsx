@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { groupHistory, releaseYear, type EnrichedEntry } from "./history";
-import { useHistory } from "./useHistory";
+import { useHistory, type HistoryCard } from "./useHistory";
 import { recommendationKey, useRecommendations } from "./useRecommendations";
 
 type AppSettings = {
@@ -82,7 +81,7 @@ async function openExternalLink(url: string) {
 }
 
 export default function App() {
-  const { entries, status, cacheWarning, metadataInterrupted, error: historyError, refresh, updateManualMatch } = useHistory();
+  const { entries, status, cacheWarning, metadataInterrupted, error: historyError, refresh, refreshAfterManualMatch } = useHistory();
   const [error, setError] = useState<string | null>(null);
   const [logPath, setLogPath] = useState("");
   const [cachePath, setCachePath] = useState("");
@@ -211,10 +210,10 @@ export default function App() {
     void saveExclusions(updated);
   };
 
-  const handleManualLink = async (entry: EnrichedEntry) => {
+  const handleManualLink = async (entry: HistoryCard) => {
     const input = window.prompt(
       `Link TMDB ID for "${entry.cleaned_title}":\nEnter a TMDB ID (e.g. 414419) or URL (e.g. https://www.themoviedb.org/movie/414419):`,
-      entry.movie?.id ? String(entry.movie.id) : ""
+      entry.tmdb_id?.toString() ?? ""
     );
     if (!input || !input.trim()) return;
 
@@ -227,16 +226,19 @@ export default function App() {
     if (isNaN(tmdbId)) return;
 
     try {
-      const paths = { logPath: normalizeSetting(logPath), cachePath: normalizeSetting(cachePath) };
-      const updated = await invoke<EnrichedEntry>("set_manual_tmdb_id", {
-        ...paths,
+      const settings = {
+        logPath: normalizeSetting(logPath),
+        cachePath: normalizeSetting(cachePath),
+        tmdbApiKey: normalizeSetting(tmdbApiKey),
+      };
+      await invoke("set_manual_tmdb_id", {
+        ...settings,
         cleanedTitle: entry.cleaned_title,
         releaseYear: entry.release_year ?? null,
         tmdbId,
-        tmdbApiKey: normalizeSetting(tmdbApiKey) || null,
       });
 
-      updateManualMatch(updated, paths);
+      await refreshAfterManualMatch(settings);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       window.alert(`Failed to link TMDB ID: ${msg}`);
@@ -283,7 +285,6 @@ export default function App() {
     return () => { cancelled = true; };
   }, []);
 
-  const items = useMemo(() => groupHistory(entries), [entries]);
   const refreshingHistory = status === "loading" || status === "metadata";
   const visibleError = error ?? historyError;
 
@@ -699,15 +700,14 @@ export default function App() {
         </div>
       )}
 
-      {status === "idle" && items.length === 0 && (
+      {status === "idle" && entries.length === 0 && (
         <div className="status empty">No history yet. Play something in VLC.</div>
       )}
 
       <section className="grid">
-        {items.map((item) => {
-          const entry = item.entry;
-          const title = entry.movie?.title ?? entry.cleaned_title;
-          const year = entry.release_year ?? releaseYear(entry.movie?.release_date ?? null);
+        {entries.map((entry) => {
+          const title = entry.display_title;
+          const year = entry.display_year;
           const tmdbLink =
             entry.tmdb_url ??
             `https://www.themoviedb.org/search?query=${encodeURIComponent(
@@ -715,17 +715,18 @@ export default function App() {
             )}`;
           const poster = entry.poster_url ?? null;
 
-          const menuKey = item.key;
+          const menuKey = entry.key;
           const isMenuOpen = activeMenuKey === menuKey;
 
           return (
-            <article className={`card ${isMenuOpen ? "menu-open" : ""}`} key={item.key}>
+            <article className={`card ${isMenuOpen ? "menu-open" : ""}`} key={entry.key}>
               <div className="poster-container">
                 <a
                   className="poster"
                   href={tmdbLink}
                   target="_blank"
                   rel="noreferrer"
+                  aria-label={`Open ${title} on TMDB`}
                   onClick={(event) => {
                     event.preventDefault();
                     void openExternalLink(tmdbLink);
@@ -736,24 +737,30 @@ export default function App() {
                   ) : (
                     <div className="poster-fallback">
                       <span>{title}</span>
-                      <button
-                        type="button"
-                        className="link-tmdb-btn"
-                        onClick={(event) => {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          void handleManualLink(entry);
-                        }}
-                        title="Link TMDB movie ID"
-                      >
-                        Link TMDB ID
-                      </button>
                     </div>
                   )}
                 </a>
+                {!poster && (
+                  <button
+                    type="button"
+                    className="link-tmdb-btn"
+                    onClick={() => void handleManualLink(entry)}
+                    title="Link TMDB movie ID"
+                  >
+                    Link TMDB ID
+                  </button>
+                )}
 
-                {/* On-hover three-dot menu on top right of poster */}
-                <div className="card-menu-wrapper" onClick={(e) => e.stopPropagation()}>
+                <div
+                  className="card-menu-wrapper"
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape" && isMenuOpen) {
+                      setActiveMenuKey(null);
+                      event.currentTarget.querySelector("button")?.focus();
+                    }
+                  }}
+                >
                   <button
                     type="button"
                     className={`card-menu-trigger ${isMenuOpen ? "active" : ""}`}
@@ -762,14 +769,9 @@ export default function App() {
                       e.stopPropagation();
                       setActiveMenuKey(isMenuOpen ? null : menuKey);
                     }}
+                    aria-expanded={isMenuOpen}
                     title="Movie options"
-                  >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-                      <circle cx="12" cy="5" r="2" />
-                      <circle cx="12" cy="12" r="2" />
-                      <circle cx="12" cy="19" r="2" />
-                    </svg>
-                  </button>
+                  />
 
                   {isMenuOpen && (
                     <div className="card-dropdown-menu" onClick={(e) => e.stopPropagation()}>
@@ -860,7 +862,7 @@ export default function App() {
                   {year && <span className="badge">{year}</span>}
                 </div>
                 <div className="meta">
-                  <span className="meta-item">{formatDate(item.watchedAt)}</span>
+                  <span className="meta-item">{formatDate(entry.watched_at)}</span>
                 </div>
               </div>
             </article>

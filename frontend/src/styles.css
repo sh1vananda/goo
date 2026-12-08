@@ -301,9 +301,34 @@ input:focus {
 }
 
 .grid {
+  --history-card-min: 140px;
+  --history-gap: 12px;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(var(--history-card-min), 1fr));
+  gap: var(--history-gap);
+}
+
+@supports (width: calc(1px * (2px / 1px))) and (width: round(down, 2px, 1px)) {
+  .grid {
+    container-type: inline-size;
+    --history-card-details: 60px;
+  }
+
+  .grid > .card {
+    /* Match the grid track and poster ratio so skipped rows take up the same space. */
+    --columns: max(1, round(down, (100cqi + var(--history-gap)) / (var(--history-card-min) + var(--history-gap)), 1));
+    --track-width: calc((100cqi + var(--history-gap)) / var(--columns) - var(--history-gap));
+    contain-intrinsic-block-size: calc((var(--track-width) - 2px) * 1.5 + var(--history-card-details));
+    content-visibility: auto;
+  }
+
+  .grid > .card:is(.menu-open, :focus-within) {
+    content-visibility: visible;
+  }
+
+  .grid > .card > .card-body {
+    block-size: var(--history-card-details);
+  }
 }
 
 .card {
@@ -362,7 +387,10 @@ input:focus {
   font-size: 0.75rem;
 }
 
-.poster-fallback .link-tmdb-btn {
+.link-tmdb-btn {
+  position: absolute;
+  inset-inline-start: 12px;
+  inset-block-end: 12px;
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 4px;
@@ -371,12 +399,12 @@ input:focus {
   font-weight: 500;
   padding: 5px 10px;
   cursor: pointer;
-  align-self: flex-start;
   transition: all 0.2s ease;
   font-family: inherit;
 }
 
-.poster-fallback .link-tmdb-btn:hover {
+.link-tmdb-btn:hover,
+.link-tmdb-btn:focus-visible {
   background: rgba(255, 255, 255, 0.15);
   color: var(--text);
   border-color: rgba(255, 255, 255, 0.35);
@@ -668,8 +696,8 @@ input:focus {
 
 @media (max-width: 640px) {
   .grid {
-    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
-    gap: 10px;
+    --history-card-min: 120px;
+    --history-gap: 10px;
   }
 }
 
@@ -717,7 +745,17 @@ input:focus {
   padding: 0;
 }
 
+.card-menu-trigger::before {
+  content: "";
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 -4px currentColor, 0 4px currentColor;
+}
+
 .card:hover .card-menu-trigger,
+.card-menu-trigger:focus-visible,
 .card-menu-trigger.active {
   opacity: 1;
   transform: scale(1);

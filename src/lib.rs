@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 pub mod app;
 pub mod enrich;
 pub mod gemini;
+pub mod history;
 pub mod nim;
 pub mod recommendations;
 pub mod tmdb;

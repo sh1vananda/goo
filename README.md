@@ -259,6 +259,8 @@ node scripts/perf-baseline.mjs run
 
 The benchmark runs three trials per scenario in a release build using isolated WebView2 profiles and local Gemini and TMDB fixtures. It measures launch to the first history frame, refresh to completion, time to the first recommendation cards, artwork decoding, and request counts. It also times the native history loader before IPC serialization. Results and synthetic profiles are written to `target/perf-baseline/runs`. The harness uses synthetic records and API keys.
 
+Run `node scripts/perf-baseline.mjs run 5 large-seeded --check-grid` to focus on the 1,000-title library and verify offscreen rendering, scrolling, keyboard focus, and card menus in WebView2.
+
 ## License
 
 MIT

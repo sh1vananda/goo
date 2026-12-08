@@ -42,8 +42,8 @@ function prepare() {
   edit("src-tauri/src/main.rs", ".or_else(read_tmdb_key)", "");
   edit("src-tauri/src/main.rs", ".or_else(read_gemini_key)", "");
   edit("src-tauri/src/main.rs", "read_nim_key().is_some()", "false");
-  edit("src-tauri/src/main.rs", "let history = goo::app::load_history_with_preview(",
-    "let benchmark_start = std::time::Instant::now();\n        let history = goo::app::load_history_with_preview(");
+  edit("src-tauri/src/main.rs", "let history = goo::app::load_history_cards(",
+    "let benchmark_start = std::time::Instant::now();\n        let history = goo::app::load_history_cards(");
   edit("src-tauri/src/main.rs", "Ok(HistoryPayload {", `
         let benchmark_ms = benchmark_start.elapsed().as_secs_f64() * 1000.0;
         if let Some(profile) = std::env::var_os("GOO_PERF_PROFILE") {
@@ -77,6 +77,12 @@ function prepare() {
 const observer = `
 const results = window.gooPerf = {};
 const time = () => performance.timeOrigin + performance.now();
+results.longTasks = [];
+if (PerformanceObserver.supportedEntryTypes.includes("longtask")) {
+  new PerformanceObserver((list) => {
+    for (const task of list.getEntries()) results.longTasks.push(task.duration);
+  }).observe({ type: "longtask", buffered: true });
+}
 let previousHistoryButton = false;
 let previousRecButton = false;
 let firstHistory = false;
@@ -198,13 +204,12 @@ async function connect(port) {
     socket.addEventListener("error", reject, { once: true });
   });
   let commandId = 0;
-  return {
-    close: () => socket.close(),
-    evaluate: (expression) => new Promise((accept, reject) => {
+  function send(method, params) {
+    return new Promise((accept, reject) => {
       const id = ++commandId;
       const timeout = setTimeout(() => {
         socket.removeEventListener("message", receive);
-        reject(new Error(`WebView2 did not respond to ${expression}`));
+        reject(new Error(`WebView2 did not respond to ${method}`));
       }, 5000);
       function receive(event) {
         const message = JSON.parse(event.data);
@@ -214,16 +219,81 @@ async function connect(port) {
         if (message.error || message.result?.exceptionDetails) {
           reject(new Error(JSON.stringify(message.error ?? message.result.exceptionDetails)));
         } else {
-          accept(message.result.result.value);
+          accept(message.result);
         }
       }
       socket.addEventListener("message", receive);
-      socket.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression, returnByValue: true } }));
-    }),
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  return {
+    close: () => socket.close(),
+    send,
+    evaluate: async (expression) =>
+      (await send("Runtime.evaluate", { expression, returnByValue: true })).result.value,
   };
 }
 
-async function trial(provider, directory, { scenario, titles, plays, seeded }) {
+async function verifyGrid(webview) {
+  const last = "document.querySelector('.grid > article:last-child')";
+  const isVisible = (selector) => webview.evaluate(`(() => {
+    const item = ${last}.querySelector(${JSON.stringify(selector)});
+    const bounds = item?.getBoundingClientRect();
+    return Boolean(bounds && bounds.top >= 0 && bounds.bottom <= innerHeight);
+  })()`);
+  await webview.evaluate("document.querySelector('.recs-modal .close-button').click()");
+  assert(await webview.evaluate(`!${last}.querySelector('.poster').checkVisibility({ contentVisibilityAuto: true })`));
+  const fullHeight = await webview.evaluate("document.documentElement.scrollHeight");
+  await webview.evaluate(`${last}.scrollIntoView({ block: 'end' })`);
+  await waitFor("the last history card", () => isVisible(".card-body"), 3000);
+  assert(Math.abs(await webview.evaluate("document.documentElement.scrollHeight") - fullHeight) <= 4);
+  assert(await webview.evaluate(`(() => {
+    const poster = ${last}.querySelector('.poster');
+    const { width, height } = poster.getBoundingClientRect();
+    return width > 0 && Math.abs(height / width - 1.5) < 0.02;
+  })()`));
+  await webview.send("Page.bringToFront");
+  await webview.evaluate(`${last}.previousElementSibling.querySelector('.card-menu-trigger').focus()`);
+
+  async function press(key, windowsVirtualKeyCode, text) {
+    const event = { key, code: key, windowsVirtualKeyCode };
+    await webview.send("Input.dispatchKeyEvent", text
+      ? { ...event, type: "keyDown", text, unmodifiedText: text }
+      : { ...event, type: "rawKeyDown" });
+    await webview.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+  }
+  await press("Tab", 9);
+  assert(await webview.evaluate(`document.activeElement === ${last}.querySelector('.poster')`));
+  await press("Tab", 9);
+  assert(await webview.evaluate(`document.activeElement === ${last}.querySelector('.link-tmdb-btn')`));
+  await press("Tab", 9);
+  const trigger = `${last}.querySelector('.card-menu-trigger')`;
+  assert(await webview.evaluate(`document.activeElement === ${trigger}`));
+  await waitFor("the focused movie menu button to become visible", () =>
+    webview.evaluate(`Number(getComputedStyle(${trigger}).opacity) >= 0.99`), 3000);
+  await press("Enter", 13, "\r");
+  await waitFor("the movie menu to expand", () =>
+    webview.evaluate(`${trigger}.getAttribute('aria-expanded') === 'true'`), 3000);
+  await waitFor("the opened menu to be inside the viewport", () => isVisible(".card-dropdown-menu"), 3000);
+  await waitFor("the open menu to receive pointer events", () => webview.evaluate(`(() => {
+    const menu = ${last}.querySelector('.card-dropdown-menu');
+    const { left, top, width, height } = menu.getBoundingClientRect();
+    return menu.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+  })()`), 3000);
+  await press("Tab", 9);
+  assert(await webview.evaluate(`document.activeElement === ${last}.querySelector('.dropdown-item')`));
+  await press("Escape", 27);
+  assert(await webview.evaluate(`document.activeElement === ${trigger} &&
+    ${trigger}.getAttribute('aria-expanded') === 'false'`));
+
+  await webview.send("Emulation.setDeviceMetricsOverride", { width: 580, height: 720, deviceScaleFactor: 1, mobile: false });
+  await waitFor("the narrow viewport", () => webview.evaluate("innerWidth === 580"), 3000);
+  await webview.evaluate(`${last}.scrollIntoView({ block: 'end' })`);
+  await waitFor("the last history card at a narrow width", () => isVisible(".card-body"), 3000);
+  assert(await webview.evaluate("document.documentElement.scrollWidth <= innerWidth"));
+}
+
+async function trial(provider, directory, { scenario, titles, plays, seeded, checkGrid }) {
   const executable = join(work, "goo-perf.exe");
   assert(existsSync(executable), "Prepare the benchmark binary first.");
   mkdirSync(directory, { recursive: true });
@@ -271,6 +341,7 @@ async function trial(provider, directory, { scenario, titles, plays, seeded }) {
       return result?.firstFrame && result.historyDone && result;
     });
     assert.equal(initial.historyCards, titles);
+    const initialDomNodes = await webview.evaluate("document.getElementsByTagName('*').length");
     const coldRequests = provider.state.tmdb;
     await webview.evaluate(`delete gooPerf.historyDone; gooPerf.warmStart = Date.now();
       document.querySelector('[title="Refresh History"]').click()`);
@@ -294,10 +365,14 @@ async function trial(provider, directory, { scenario, titles, plays, seeded }) {
     assert.equal(recs.posterCount, scenario === "tmdb-503" ? 0 : 5);
     const native = readFileSync(join(directory, "history-native-ms.txt"), "utf8").trim().split(/\r?\n/).map(Number);
     assert.equal(native.length, 2);
+    if (checkGrid) await verifyGrid(webview);
     return {
       scenario, titles, plays,
       firstCardsMs: initial.firstCards - launch,
       firstFrameMs: initial.firstFrame - launch,
+      historyDomToFrameMs: initial.firstFrame - initial.firstCards,
+      initialDomNodes,
+      startupLongTasksMs: initial.longTasks,
       coldHistoryDoneMs: initial.historyDone - launch,
       coldHistoryNativeMs: native[0],
       coldTmdbRequests: coldRequests,
@@ -309,6 +384,7 @@ async function trial(provider, directory, { scenario, titles, plays, seeded }) {
       recommendationArtworkMs: recs.postersDone - recs.recommendationsStart,
       decodedPosters: recs.posterCount,
       recommendationTmdbRequests: recommendationRequests,
+      ...(checkGrid && { gridCheckPassed: true }),
     };
   } finally {
     webview?.close();
@@ -320,7 +396,9 @@ async function trial(provider, directory, { scenario, titles, plays, seeded }) {
 }
 
 async function benchmark() {
-  const iterations = Number(process.argv[3] ?? 3);
+  const [repeats, selectedScenario, option] = process.argv.slice(3);
+  assert(!option || option === "--check-grid", "Unknown benchmark option");
+  const iterations = Number(repeats ?? 3);
   assert(Number.isInteger(iterations) && iterations > 0);
   const directory = join(work, "runs", `${Date.now()}-${process.pid}`);
   const provider = await fixtureProvider();
@@ -330,10 +408,13 @@ async function benchmark() {
       { scenario: "cold-then-warm", titles: 250, plays: 2000, seeded: false },
       { scenario: "tmdb-503", titles: 250, plays: 2000, seeded: false },
       { scenario: "large-seeded", titles: 1000, plays: 10000, seeded: true },
-    ];
+    ].filter(({ scenario }) => !selectedScenario || scenario === selectedScenario);
+    assert(scenarios.length > 0, "Unknown benchmark scenario");
     for (let index = 0; index < iterations; index++) {
       for (const scenario of scenarios) {
-        const result = await trial(provider, join(directory, `${scenario.scenario}-${index + 1}`), scenario);
+        const result = await trial(provider, join(directory, `${scenario.scenario}-${index + 1}`), {
+          ...scenario, checkGrid: index === 0 && option === "--check-grid",
+        });
         console.log(JSON.stringify(result));
         rows.push(result);
       }

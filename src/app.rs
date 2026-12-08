@@ -1,6 +1,9 @@
 use crate::enrich::{lookup_movies, EnrichedEntry, MovieCache};
+use crate::history::{group_history, HistoryCard};
 use crate::read_watch_log;
 use crate::tmdb::{TmdbClient, TmdbError};
+use crate::WatchEntry;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -11,8 +14,8 @@ pub enum AppError {
 }
 
 #[derive(Debug, Clone)]
-pub struct EnrichedHistory {
-    pub entries: Vec<EnrichedEntry>,
+pub struct EnrichedHistory<T = EnrichedEntry> {
+    pub entries: Vec<T>,
     pub cache_path: PathBuf,
     pub cache_warning: Option<String>,
     pub metadata_interrupted: bool,
@@ -37,6 +40,37 @@ pub fn load_history_with_preview(
     tmdb_api_key: Option<&str>,
     preview: Option<impl FnOnce(Vec<EnrichedEntry>)>,
 ) -> Result<EnrichedHistory, AppError> {
+    load_history(
+        log_path,
+        cache_path,
+        tmdb_api_key,
+        preview,
+        |cache, entries| cache.hydrate(entries.into_owned()),
+    )
+}
+
+pub fn load_history_cards(
+    log_path: &Path,
+    cache_path: Option<&Path>,
+    tmdb_api_key: Option<&str>,
+    preview: impl FnOnce(Vec<HistoryCard>),
+) -> Result<EnrichedHistory<HistoryCard>, AppError> {
+    load_history(
+        log_path,
+        cache_path,
+        tmdb_api_key,
+        Some(preview),
+        |cache, entries| group_history(&entries, cache),
+    )
+}
+
+fn load_history<T>(
+    log_path: &Path,
+    cache_path: Option<&Path>,
+    tmdb_api_key: Option<&str>,
+    preview: Option<impl FnOnce(Vec<T>)>,
+    project: impl Fn(&MovieCache, Cow<'_, [WatchEntry]>) -> Vec<T>,
+) -> Result<EnrichedHistory<T>, AppError> {
     let cache_path = cache_path
         .map(PathBuf::from)
         .unwrap_or_else(|| default_cache_path(log_path));
@@ -51,7 +85,7 @@ pub fn load_history_with_preview(
         let jobs = cache.missing_titles(&entries);
         if !jobs.is_empty() {
             if let Some(preview) = preview {
-                preview(cache.hydrate(entries.clone()));
+                preview(project(&cache, Cow::Borrowed(&entries)));
             }
             let lookups = lookup_movies(&jobs, |title, year| client.best_match(title, year));
             metadata_interrupted = lookups.interrupted;
@@ -68,7 +102,7 @@ pub fn load_history_with_preview(
     }
 
     Ok(EnrichedHistory {
-        entries: cache.hydrate(entries),
+        entries: project(&cache, Cow::Owned(entries)),
         cache_path,
         cache_warning,
         metadata_interrupted,

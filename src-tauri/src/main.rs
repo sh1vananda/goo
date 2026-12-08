@@ -1,13 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
+use goo::history::HistoryCard;
 use goo::recommendations::{EnrichedRecommendation, Recommendation};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize)]
 struct HistoryPayload {
-    entries: Vec<goo::enrich::EnrichedEntry>,
+    entries: Vec<HistoryCard>,
     cache_warning: Option<String>,
     metadata_interrupted: bool,
 }
@@ -53,7 +54,7 @@ async fn load_history(
     log_path: Option<String>,
     cache_path: Option<String>,
     tmdb_api_key: Option<String>,
-    preview: tauri::ipc::Channel<Vec<goo::enrich::EnrichedEntry>>,
+    preview: tauri::ipc::Channel<Vec<HistoryCard>>,
 ) -> Result<HistoryPayload, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let settings = read_settings();
@@ -63,13 +64,13 @@ async fn load_history(
 
         let cache_path = cache_path.as_deref().map(Path::new);
         let api_key = api_key.as_deref();
-        let history = goo::app::load_history_with_preview(
+        let history = goo::app::load_history_cards(
             &log_path,
             cache_path,
             api_key,
-            Some(|entries| {
+            |entries| {
                 let _ = preview.send(entries);
-            }),
+            },
         )
         .map_err(|err| err.to_string())?;
 
@@ -280,7 +281,7 @@ async fn set_manual_tmdb_id(
     release_year: Option<i32>,
     tmdb_id: u32,
     tmdb_api_key: Option<String>,
-) -> Result<goo::enrich::EnrichedEntry, String> {
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let settings = read_settings();
         let log_path = resolve_log_path(log_path.or(settings.log_path))?;
@@ -298,20 +299,8 @@ async fn set_manual_tmdb_id(
             .map_err(|e| format!("Failed to fetch movie from TMDB: {e}"))?
             .ok_or_else(|| format!("Movie with TMDB ID {tmdb_id} not found on TMDB."))?;
 
-        let poster_url = movie.poster_url(goo::tmdb::DEFAULT_POSTER_SIZE);
-        let tmdb_url = Some(movie.tmdb_url());
-        goo::enrich::MovieCache::store_manual(&cache_path, &cleaned_title, release_year, movie.clone())
-            .map_err(|e| format!("Could not save the TMDB match: {e}"))?;
-
-        Ok(goo::enrich::EnrichedEntry {
-            watched_at: None,
-            raw_title: cleaned_title.clone(),
-            cleaned_title,
-            release_year,
-            movie: Some(movie),
-            tmdb_url,
-            poster_url,
-        })
+        goo::enrich::MovieCache::store_manual(&cache_path, &cleaned_title, release_year, movie)
+            .map_err(|e| format!("Could not save the TMDB match: {e}"))
     })
     .await
     .map_err(|e| e.to_string())?
